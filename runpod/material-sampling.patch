@@ -1,0 +1,91 @@
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -257,18 +257,52 @@
+     
+     # Trilinear sampling from the attribute volume (Color, Material props)
+     attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda')
+-    attrs[mask] = grid_sample_3d(
++    sample_coords = torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1)
++    sampled = grid_sample_3d(
+         attr_volume,
+-        torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
++        sample_coords,
+         shape=torch.Size([1, attr_volume.shape[1], *grid_size.tolist()]),
+         grid=((valid_pos - aabb[0]) / voxel_size).reshape(1, -1, 3),
+         mode='trilinear',
+     )
+-    if use_tqdm:
+-        pbar.update(1)
+-    if verbose:
+-        print("Done")
+-    
++    sampled = sampled.reshape(-1, attr_volume.shape[1])
++    # A sparse lookup outside the material volume returns zeros in every channel.
++    # Probe occupancy separately so a supported black material remains exact.
++    candidates = (sampled == 0).all(dim=-1).nonzero().flatten()
++    if candidates.numel():
++        occupancy = torch.ones_like(attr_volume[:, :1]).contiguous()
++        support_shape = torch.Size([1, 1, *grid_size.tolist()])
++
++        def supported(points):
++            grid = ((points - aabb[0]) / voxel_size).reshape(1, -1, 3)
++            return grid_sample_3d(occupancy, sample_coords, shape=support_shape,
++                                  grid=grid, mode='trilinear').reshape(-1) > 0
++
++        missing = candidates[~supported(valid_pos[candidates])]
++        attrs[mask] = sampled
++        pixels = mask.nonzero()[missing]
++        surface = pos[pixels[:, 0], pixels[:, 1]]
++        if len(surface):
++            found = supported(surface)
++            recovered = pixels[found]
++            if len(recovered):
++                grid = ((surface[found] - aabb[0]) / voxel_size).reshape(1, -1, 3)
++                attrs[recovered[:, 0], recovered[:, 1]] = grid_sample_3d(
++                    attr_volume, sample_coords, shape=torch.Size([1, attr_volume.shape[1], *grid_size.tolist()]),
++                    grid=grid, mode='trilinear').reshape(-1, attr_volume.shape[1])
++            # Include residual misses in the existing material inpainting pass.
++            unresolved = pixels[~found]
++            mask[unresolved[:, 0], unresolved[:, 1]] = False
++            if verbose:
++                print(f"Material samples: {len(missing)} unsupported, {len(recovered)} recovered, {len(unresolved)} inpainted")
++    else:
++        attrs[mask] = sampled
++    del sampled
++    if use_tqdm:
++        pbar.update(1)
++    if verbose:
++        print("Done")
++
+     # --- Texture Post-Processing & Material Construction ---
+     if use_tqdm:
+         pbar.set_description("Finalizing mesh")
+@@ -284,2 +318,12 @@
+     alpha = np.clip(attrs[..., attr_layout['alpha']].cpu().numpy() * 255, 0, 255).astype(np.uint8)
++    from opaque_material import pad_material_edges, recover_opaque_samples
++    triangles = out_vertices[out_faces.long()]
++    normals = torch.nn.functional.normalize(torch.linalg.cross(
++        triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), dim=1)
++    face_ids = (rast[0, ..., 3].int() - 1).clamp_min(0)
++    repaired = recover_opaque_samples(
++        (base_color, metallic, roughness, alpha), mask, pos.cpu().numpy(),
++        face_ids.cpu().numpy(), normals.cpu().numpy(), voxel_size.max().item())
++    if verbose:
++        print(f"Recovered {repaired} low-opacity material samples on opaque surfaces")
+     alpha_mode = 'OPAQUE'
+@@ -295,2 +339,3 @@
+     # Standard PBR packs Metallic and Roughness into Blue and Green channels
++    pad_material_edges((base_color, metallic, roughness, alpha), mask)
+     material = trimesh.visual.material.PBRMaterial(
+--- a/trellis2/pipelines/trellis2_image_to_3d.py
++++ b/trellis2/pipelines/trellis2_image_to_3d.py
+@@ -469,6 +469,9 @@
+         """
+         meshes, subs = self.decode_shape_slat(shape_slat, resolution)
+         tex_voxels = self.decode_tex_slat(tex_slat, subs)
++        del subs
++        # CuMesh allocates outside PyTorch while building raw-mesh connectivity.
++        torch.cuda.empty_cache()
+         out_mesh = []
+         for m, v in zip(meshes, tex_voxels):
+             m.fill_holes()

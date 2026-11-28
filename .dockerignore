@@ -1,0 +1,18 @@
+# Build from the repository root; send only worker source to Docker.
+**
+!trellis2/
+!trellis2/**
+!o-voxel/
+!o-voxel/**
+!runpod/
+!runpod/**
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+**/__pycache__/
+**/*.pyc
+**/.git
+**/.env*
+**/*.log
+**/*.so
+**/build/
+**/*.egg-info/

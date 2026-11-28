@@ -1,0 +1,79 @@
+# Local credentials and machine configuration
+.env
+.env.*
+!.env.example
+.aws/
+.codex/
+.agents/
+.vscode/
+.idea/
+credentials*.json
+*service-account*.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python environments, caches and build products
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*.so
+*.dll
+*.pyd
+*.egg-info/
+build/
+dist/
+.cache/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+
+# Generated models, local caches and downloaded weights
+output/
+outputs/
+unity_export/
+weights/
+checkpoints/
+hf_cache/
+triton_cache/
+*.ckpt
+*.safetensors
+*.pth
+*.pt
+*.onnx
+*.task
+*.glb
+*.gltf
+*.obj
+*.ply
+*.fbx
+*.blend
+*.log
+*.tmp
+*.db
+*.sqlite*
+
+# The Unity viewer is configured separately
+UnityViewer/
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Ll]ogs/
+[Uu]ser[Ss]ettings/
+
+# Small public demonstration set; other personal inputs remain local
+examples/*
+!examples/chair.png
+!examples/teapot.png
+!examples/knight.png
+
+# Local reference material and editor files
+workspace.txt
+trellis2 paper.pdf
+.DS_Store
+Thumbs.db

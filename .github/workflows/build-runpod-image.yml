@@ -1,0 +1,79 @@
+name: Build Spatiala RunPod image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'trellis2/**'
+      - 'o-voxel/**'
+      - 'runpod/**'
+      - 'pipeline/**'
+      - 'tests/**'
+      - 'generate.py'
+      - 'trellis2_mcp.py'
+      - 'hand_gesture_bridge.py'
+      - 'requirements*.txt'
+      - '.dockerignore'
+      - '.gitattributes'
+      - '.github/workflows/build-runpod-image.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: spatiala-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -r requirements-test.txt
+      - run: python -m unittest discover -s tests -q
+      - run: git apply --check runpod/material-sampling.patch
+      - run: bash -n runpod/start.sh
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/boost
+          df -h
+      - name: Image name
+        id: image
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: echo "name=ghcr.io/${OWNER,,}/spatiala-trellis2" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: runpod/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:latest
+            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache
+          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max
+          build-args: MAX_JOBS=2

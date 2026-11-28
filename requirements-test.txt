@@ -1,0 +1,11 @@
+# CPU-only API/client tests. CUDA inference is tested on RunPod.
+Pillow
+httpx
+numpy
+scipy
+opencv-python-headless
+fastapi
+python-multipart
+mcp
+google-genai>=2.33,<3
+python-dotenv>=1,<2

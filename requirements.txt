@@ -1,0 +1,9 @@
+# Local RunPod client, Unity integration, and gesture control.
+Pillow
+httpx
+numpy
+opencv-python
+mediapipe
+mcp
+google-genai>=2.33,<3
+python-dotenv>=1,<2

@@ -1,0 +1,263 @@
+"""Stage generated .glb models and launch Unity + the hand-gesture bridge."""
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Sequence
+
+from .config import DEFAULT_UNITY_PROJECT, PROJECT_DIR, UNITY_EXPORT_DIR, safe_name
+
+logger = logging.getLogger(__name__)
+
+
+def find_unity_editor(explicit: str | None = None) -> Path:
+    """Resolve Unity.exe: explicit arg > UNITY_EDITOR_PATH env > Unity Hub installs > PATH."""
+    for candidate in (explicit, os.environ.get("UNITY_EDITOR_PATH"), shutil.which("Unity")):
+        if candidate and Path(candidate).is_file():
+            return Path(candidate)
+
+    hub_root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Unity" / "Hub" / "Editor"
+    installs = sorted(hub_root.glob("*/Editor/Unity.exe"), reverse=True)
+    if installs:
+        return installs[0]
+    raise FileNotFoundError(
+        "Unity.exe not found. Pass --unity-path or set UNITY_EDITOR_PATH."
+    )
+
+
+def stage_glb_for_unity(
+    results: Sequence[object],
+    export_dir: Path = UNITY_EXPORT_DIR,
+) -> list[Path]:
+    """Atomically copy generated .glb files into the Unity watch folder."""
+    export_dir = Path(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    staged: list[Path] = []
+    for result in results:
+        glb_path = getattr(result, "glb_path", None)
+        if not glb_path:
+            continue
+        src = Path(glb_path)
+        if not src.is_file():
+            continue
+
+        name = safe_name(getattr(result, "name", None) or src.stem)
+        dest = export_dir / f"{name}.glb"
+        tmp = export_dir / f".{name}.{os.getpid()}.glb.tmp"
+        try:
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dest)
+            os.utime(dest, None)
+        finally:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+        staged.append(dest)
+
+    return staged
+
+
+def _is_unity_project_open(project_path: Path) -> bool:
+    """Return True if Unity appears to already have this project open."""
+    lockfile = Path(project_path) / "Temp" / "UnityLockfile"
+    if not lockfile.exists():
+        return False
+
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq Unity.exe", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return "Unity.exe" in proc.stdout
+        except Exception:
+            return True
+    return True
+
+
+def _is_pid_running(pid: int) -> bool:
+    """Check whether a process with the given PID is still active."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        kernel32 = ctypes.windll.kernel32
+        process_query_limited_information = 0x1000
+        still_active = 259
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == still_active
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def start_gesture_bridge(
+    export_dir: Path = UNITY_EXPORT_DIR,
+    udp_host: str = "127.0.0.1",
+    udp_port: int = 5055,
+    no_preview: bool = False,
+) -> subprocess.Popen | None:
+    """Start hand_gesture_bridge.py unless an instance is already running."""
+    export_dir = Path(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = export_dir / ".gesture_bridge.pid"
+
+    if pid_file.is_file():
+        try:
+            existing_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except ValueError:
+            existing_pid = 0
+        if _is_pid_running(existing_pid):
+            logger.info("Hand-gesture bridge already running (PID %d)", existing_pid)
+            return None
+        pid_file.unlink(missing_ok=True)
+
+    venv_python = PROJECT_DIR / "venv" / "Scripts" / "python.exe"
+    python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+
+    cmd = [
+        python_exe,
+        str(PROJECT_DIR / "hand_gesture_bridge.py"),
+        "--host",
+        udp_host,
+        "--port",
+        str(udp_port),
+    ]
+    if no_preview:
+        cmd.append("--no-preview")
+
+    popen_kwargs: dict = {"cwd": str(PROJECT_DIR)}
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+
+    logger.info("Launching hand-gesture bridge: %s", " ".join(cmd))
+    return subprocess.Popen(cmd, **popen_kwargs)
+
+
+def _wait_for_unity_model_loaded(
+    export_dir: Path,
+    expected_glb: Path,
+    since_ts: float,
+    timeout_seconds: float = 90.0,
+    poll_interval: float = 0.4,
+) -> bool:
+    """Wait until GlbFolderWatcher writes .model_loaded confirming expected_glb is displayed."""
+    marker = export_dir / ".model_loaded"
+    expected_name = expected_glb.name.lower()
+    deadline = time.monotonic() + max(0.0, timeout_seconds)
+
+    while True:
+        if marker.is_file():
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+                loaded_glb = Path(str(data.get("glb", "")))
+                loaded_at = float(data.get("loaded_at", marker.stat().st_mtime))
+                if loaded_at >= since_ts - 1.0 and (
+                    loaded_glb.name.lower() == expected_name
+                    or str(loaded_glb).lower() == str(expected_glb).lower()
+                ):
+                    return True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval, remaining))
+
+
+def open_in_unity(
+    results: Sequence[object],
+    unity_path: str | None = None,
+    project_path: Path | str = DEFAULT_UNITY_PROJECT,
+    export_dir: Path = UNITY_EXPORT_DIR,
+    launch_gestures: bool = True,
+    no_preview: bool = False,
+    wait_for_load: bool = True,
+    load_timeout: float = 90.0,
+) -> dict:
+    """Stage .glb output for Unity, open & load it in Unity, then start gesture control."""
+    if not results:
+        raise ValueError("No models to open.")
+
+    export_dir = Path(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    stage_ts = time.time()
+    (export_dir / ".model_loaded").unlink(missing_ok=True)
+
+    staged = stage_glb_for_unity(results, export_dir)
+    if not staged:
+        raise ValueError("No .glb models found in results to open in Unity.")
+
+    project = Path(project_path)
+    open_req = export_dir / ".open_request"
+    open_req.write_text(
+        json.dumps({"glb": str(staged[-1]), "ts": time.time()}, indent=2),
+        encoding="utf-8",
+    )
+
+    unity_proc: subprocess.Popen | None = None
+    if not _is_unity_project_open(project):
+        unity_exe = find_unity_editor(unity_path)
+        unity_proc = subprocess.Popen(
+            [
+                str(unity_exe),
+                "-projectPath",
+                str(project),
+                "-executeMethod",
+                "SpatialViewer.Editor.SpatialViewerAutoPlay.OpenAndPlay",
+            ]
+        )
+        logger.info("Started Unity Editor (PID %d) for project %s", unity_proc.pid, project)
+    else:
+        logger.info("Unity Editor is already open; staged %s for hot-load.", staged[-1].name)
+
+    model_loaded = False
+    if launch_gestures and wait_for_load:
+        logger.info("Waiting for Unity to open and load %s...", staged[-1].name)
+        model_loaded = _wait_for_unity_model_loaded(
+            export_dir,
+            staged[-1],
+            since_ts=stage_ts,
+            timeout_seconds=load_timeout,
+        )
+        if model_loaded:
+            logger.info("Unity finished loading %s; starting hand_gesture_bridge.py", staged[-1].name)
+        else:
+            logger.warning(
+                "Timed out waiting %.0fs for Unity load confirmation of %s; starting hand_gesture_bridge.py anyway.",
+                load_timeout,
+                staged[-1].name,
+            )
+
+    gesture_proc: subprocess.Popen | None = None
+    if launch_gestures:
+        gesture_proc = start_gesture_bridge(export_dir=export_dir, no_preview=no_preview)
+        if gesture_proc is not None:
+            logger.info("Started hand-gesture bridge (PID %d)", gesture_proc.pid)
+
+    return {
+        "staged": staged,
+        "unity_proc": unity_proc,
+        "gesture_proc": gesture_proc,
+        "model_loaded": model_loaded,
+    }
