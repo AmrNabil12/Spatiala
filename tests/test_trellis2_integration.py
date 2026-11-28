@@ -557,8 +557,9 @@ class TestLocalClientAndIntegration(unittest.TestCase):
             cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
         )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         tools = json.loads(proc.stdout.strip())
         self.assertEqual(tools, ["trellis2_generate", "trellis2_health"])
 
