@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Verify the requested commit before starting services or loading model weights.
+python "$(dirname "${BASH_SOURCE[0]}")/deployment_revision.py"
+
 # Enable RunPod SSH access when PUBLIC_KEY is injected
 if [[ -n "${PUBLIC_KEY:-}" ]] && [[ -x /usr/sbin/sshd ]]; then
     mkdir -p /root/.ssh /run/sshd

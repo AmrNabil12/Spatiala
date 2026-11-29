@@ -85,3 +85,9 @@ jobs:
           build-args: |
             MAX_JOBS=2
             SPATIALA_REVISION=${{ github.sha }}
+      - name: RunPod deployment values
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          COMMIT_ID: ${{ github.sha }}
+        run: |
+          printf 'Container Image: `%s:latest`\n\nEnvironment variable: `commit_id=%s`\n\nSave/redeploy the endpoint after this successful image publication.\n' "$IMAGE" "$COMMIT_ID" >> "$GITHUB_STEP_SUMMARY"

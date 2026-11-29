@@ -40,7 +40,7 @@ ghcr.io/amrnabil12/spatiala-trellis2:sha-<full-commit-sha>
 
 Push runtime/application changes to `main`, or run the workflow manually. Build locally from the repository root with `docker build -f runpod/Dockerfile -t spatiala-trellis2 .`.
 
-Use a **96 GB GPU for `1536_cascade`** and a separate **24 GB GPU for other pipelines**. Set `HF_TOKEN` and worker `API_KEY` through RunPod, and attach persistent storage for weights and results. The image includes CUDA 12.8 and Blackwell support. Point the worker template at the new image; use the immutable SHA tag for a specific revision. If your template composes its image tag from `IMAGE_REV`, update that variable after publication. The workflow does not deploy or reconfigure RunPod.
+Use a **96 GB GPU for `1536_cascade`** and a separate **24 GB GPU for other pipelines**. Set `HF_TOKEN` and worker `API_KEY` through RunPod, and attach persistent storage for weights and results. The image includes CUDA 12.8 and Blackwell support. For future builds, keep Container Image on `:latest`, then update `commit_id` to the newly published full commit SHA and save/redeploy. Startup checks that the pulled image actually contains that commit before loading weights. Use an explicit immutable SHA image tag to select an older artifact. The workflow does not deploy or reconfigure RunPod.
 
 See [worker setup](runpod/README.md) for environment variables and API routes.
 

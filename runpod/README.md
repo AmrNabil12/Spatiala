@@ -12,6 +12,7 @@ Set these values through RunPod's environment/secret configuration:
 |---|---|
 | `HF_TOKEN` | Access to `facebook/dinov3-vitl16-pretrain-lvd1689m` and `briaai/RMBG-2.0`; accept their access terms first |
 | `API_KEY` | Worker API bearer authentication; set it for a public endpoint |
+| `commit_id` | Optional full Git commit hash expected in the pulled image; checked before services or model loading |
 | `TRELLIS2_MODEL_ID` | Defaults to `microsoft/TRELLIS.2-4B` |
 | `TRELLIS2_MAX_NUM_TOKENS` | Defaults to `81920`; upstream may reduce internal resolution above the budget |
 | `HF_HOME` | Weight cache; auto-detected under persistent storage |
@@ -36,7 +37,11 @@ From the repository root:
 docker build -f runpod/Dockerfile -t spatiala-trellis2 .
 ```
 
-Push relevant changes to Spatiala's `main` branch or manually run [the workflow](../.github/workflows/build-runpod-image.yml). It runs CPU tests and publishes `ghcr.io/amrnabil12/spatiala-trellis2:latest` plus `:sha-<full-commit-sha>`. The SHA tag identifies the tested source revision. In the RunPod template, select this new image name and the published tag; update `IMAGE_REV` if the template derives the tag from that variable. The workflow publishes only; deployment remains a separate RunPod action.
+Push relevant changes to Spatiala's `main` branch or manually run [the workflow](../.github/workflows/build-runpod-image.yml). It runs CPU tests and publishes `ghcr.io/amrnabil12/spatiala-trellis2:latest` plus `:sha-<full-commit-sha>`. The workflow publishes only; deployment remains a separate RunPod action.
+
+To update future builds through an environment variable, set the endpoint's Container Image once to `ghcr.io/amrnabil12/spatiala-trellis2:latest`. After each successful image publication, set `commit_id` to that build's full 40-character Git SHA and save/redeploy the endpoint. The workflow summary prints the exact value. RunPod uses rolling releases for endpoint configuration changes; replacement workers pull the configured image. Startup verifies `commit_id` against the image's embedded `SPATIALA_REVISION` before any services or model weights load. A stale image or mistyped commit produces a clear error with the expected/actual revisions. `COMMIT_ID` and `commit_ID` are accepted aliases; conflicting values are rejected.
+
+`commit_id` is a version check on the pulled image, not image-tag interpolation or a Git checkout inside the container. It cannot select an older image while `:latest` points at a newer commit. Use the explicit `:sha-<full-commit-sha>` Container Image for rollback or strict artifact selection. See [RunPod rolling releases](https://docs.runpod.io/serverless/endpoints/rolling-releases) for worker replacement and image caching behavior.
 
 ### Build speed
 
