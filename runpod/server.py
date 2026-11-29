@@ -231,9 +231,9 @@ class Trellis2Engine:
                 )[0]
                 log.info("Decoded resolution %d, vertices=%d faces=%d material_voxels=%d",
                          round(1 / mesh.voxel_size), len(mesh.vertices), len(mesh.faces), len(mesh.coords))
-                # Retain the decoded surface AND its voxel correspondence. CuMesh
-                # simplification replaces/moves vertices, but not the material grid.
-                material_source = (mesh.vertices, mesh.faces, mesh.vertex_voxel_coords)
+                # Geometry has completed Microsoft's decoder cleanup. Materials
+                # retain the uncapped source recorded before that cleanup.
+                material_source = mesh.decoded_material_source
                 emit("simplifying_mesh")
                 # Microsoft example.py applies this face limit before GLB export.
                 mesh.simplify(16_777_216)

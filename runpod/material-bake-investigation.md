@@ -94,3 +94,54 @@ not been measured locally at the reported 186.9-million-face size.
 This establishes a supported material definition for finite decoded faces with
 matching material voxel identities. It does not guarantee that a generative
 model will predict correct geometry or colors for every image.
+
+## Follow-up: job a1a77177dc13 and geometry restoration
+
+The next run used image revision `b21f7ee` on a 94.97 GiB RTX PRO 6000. It
+completed, but the user's visual review found eye/mask openings and an upper-lip
+spot. Its bake report contained 5,267,703 covered texels, **zero primary misses,
+zero source-face fallback samples, zero zero-alpha samples, and zero unresolved
+samples**. The source field was finite and its channel bounds matched the earlier
+run. Consequently, none of the new source-face interpolation was exercised in
+this result, and missing sparse samples do not explain its remaining spot.
+
+The actual downloaded GLB was inspected with independent local OpenGL renders:
+base color without lighting, neutral geometry, metallic, roughness and face
+orientation, with backface culling both enabled and disabled. A geometric ray
+check confirmed the spot:
+
+- At the dark upper-lip pixel, world position was approximately
+  `(0.029004, 0.015136, -0.131662)`.
+- Adjacent visible lip pixels were near `z=0.249`.
+- None of 37 nearby front-surface triangles contained the ray's XY position in
+  double-precision barycentric tests. It passes through a real front-surface gap
+  and sees dark geometry behind it. Disabling backface culling did not remove it.
+
+This distinguishes a geometry opening from a black color assigned to the lip.
+It does not establish the cause of every dark pixel in every input. Exact-position
+welding found 165 boundary edges and 59,483 edges with more than two incident
+faces. A screenshot alone cannot distinguish these topology problems from
+material boundaries or rendering differences.
+
+The prior patch's deferred decoder hole filling was a deviation from Microsoft's
+geometry sequence. The corrected sequence restores decoder `fill_holes()`
+**before** the example's face-limit simplification, keeping its original default
+arguments and the upstream exporter geometry operations. The uncapped material
+reference is recorded separately before that fill. No character-specific mesh
+patch is applied to the downloaded model.
+
+Before the native pass, the decoder releases completed sparse decoder objects,
+clears the shape/texture inputs' reconstructable spatial caches, collects unused
+Python objects, and releases unused PyTorch CUDA cache. Only memory lifetime
+changes; decoded coordinates, attributes and neural operations are retained.
+This avoids retaining convolution workspaces during raw-mesh connectivity, the
+stage that exhausted memory in earlier logs. The next production run must still
+measure peak memory and the visual effect of restoring the operation order.
+
+The unlit base-color render does not show the broad facial darkening of the
+user's lit Unity screenshot. The GLB base-color factor is white and opaque; no
+exporter tint was applied. Microsoft's own PBR renderer converts its base color
+to linear light before shading (`gb_basecolor ** 2.2`), so an extra export gamma
+or brightness boost is not justified. The existing supported, opacity-aware
+material sampler stays in place. Lighting and generated source colors must be
+assessed separately from demonstrated sampling gaps.

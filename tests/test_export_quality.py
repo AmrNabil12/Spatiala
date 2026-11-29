@@ -59,6 +59,7 @@ class ExportQualityTests(unittest.TestCase):
         mesh = SimpleNamespace(faces=[(0, 1, 2)], vertices=[], coords=[], attrs=[], vertex_voxel_coords=[],
                                layout={}, voxel_size=1 / 1536, simplify=Mock())
         decoded_source = (mesh.vertices, mesh.faces, mesh.vertex_voxel_coords)
+        mesh.decoded_material_source = decoded_source
         def simplify(target):
             mesh.vertices = ["moved vertex"]
             mesh.faces = [(2, 1, 0)]

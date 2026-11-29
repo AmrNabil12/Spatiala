@@ -79,20 +79,30 @@
          baseColorTexture=Image.fromarray(np.concatenate([base_color, alpha], axis=-1)),
 --- a/trellis2/pipelines/trellis2_image_to_3d.py
 +++ b/trellis2/pipelines/trellis2_image_to_3d.py
-@@ -471,5 +471,8 @@
-         tex_voxels = self.decode_tex_slat(tex_slat, subs)
-+        del subs
-+        # CuMesh allocates outside PyTorch while building raw-mesh connectivity.
-+        torch.cuda.empty_cache()
-         out_mesh = []
+@@ -473,3 +473,2 @@
          for m, v in zip(meshes, tex_voxels):
 -            m.fill_holes()
-+            # Export caps holes after retaining the material-bearing source mesh.
              out_mesh.append(
-@@ -485,2 +488,4 @@
+@@ -485,2 +484,20 @@
              )
-+            # Carry identity, not an assumption about texture row ordering.
-+            out_mesh[-1].vertex_voxel_coords = m.vertex_voxel_coords
++            # The material reference remains the uncapped decoded surface.
++            out_mesh[-1].decoded_material_source = (m.vertices, m.faces, m.vertex_voxel_coords)
++        if not out_mesh:
++            raise RuntimeError("TRELLIS.2 produced no decoded meshes.")
++        # Retain only output tensors before native geometry cleanup. Sparse
++        # decoder objects also own large, now-unused convolution caches.
++        del meshes, subs, tex_voxels, m, v
++        shape_slat.clear_spatial_cache()
++        tex_slat.clear_spatial_cache()
++        import gc
++        gc.collect()
++        torch.cuda.empty_cache()
++        # Match Microsoft's order: decoder hole filling BEFORE the example's
++        # face-limit simplification, then the unchanged exporter geometry path.
++        for mesh in out_mesh:
++            print(f"Upstream decoder cleanup: vertices={len(mesh.vertices)} faces={len(mesh.faces)}", flush=True)
++            mesh.fill_holes()
++            print(f"After upstream decoder cleanup: vertices={len(mesh.vertices)} faces={len(mesh.faces)}", flush=True)
          return out_mesh
 --- a/trellis2/models/sc_vaes/fdg_vae.py
 +++ b/trellis2/models/sc_vaes/fdg_vae.py

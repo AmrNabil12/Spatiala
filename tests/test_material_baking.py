@@ -362,27 +362,47 @@ class ExportPatchTests(unittest.TestCase):
         self.assertEqual(report['unresolved'], 0)
 
 
-    def test_decoder_retains_uncapped_material_source_until_export(self):
+    def test_upstream_cleanup_precedes_simplification_and_preserves_uncapped_material_source(self):
         tree = ast.parse(self.pipeline_source)
         pipeline = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                         and node.name == 'Trellis2ImageTo3DPipeline')
         decoder = next(node for node in pipeline.body if isinstance(node, ast.FunctionDef) and node.name == 'decode_latent')
+        events = []
 
         class Output:
             def __init__(self, vertices, faces, **kwargs):
                 self.vertices, self.faces = vertices, faces
                 self.__dict__.update(kwargs)
 
-        mesh = SimpleNamespace(vertices=torch.zeros(3, 3), faces=torch.tensor([[0, 1, 2]]), vertex_voxel_coords=torch.zeros(3, 3, dtype=torch.int32))
-        mesh.fill_holes = lambda: self.fail('Hole filling must wait until the material reference is retained.')
+            def fill_holes(self):
+                events.append('upstream_hole_fill')
+                source_vertices, source_faces, _ = self.decoded_material_source
+                self.vertices = torch.cat((self.vertices, torch.ones(1, 3)))
+                self.faces = torch.cat((self.faces, torch.tensor([[0, 1, 3]])))
+                self.assert_source = (source_vertices, source_faces)
+
+        mesh = SimpleNamespace(vertices=torch.zeros(3, 3), faces=torch.tensor([[0, 1, 2]]),
+                               vertex_voxel_coords=torch.zeros(3, 3, dtype=torch.int32))
         voxel = SimpleNamespace(coords=torch.zeros(1, 4, dtype=torch.int32), feats=torch.ones(1, 6),
                                 shape=torch.Size([1, 6]), spatial_shape=torch.Size([1, 1, 1]))
-        engine = SimpleNamespace(decode_shape_slat=lambda *args: ([mesh], []),
-                                 decode_tex_slat=lambda *args: [voxel], pbr_attr_layout=LAYOUT)
+        def shape_decode(*args):
+            events.append('shape_decode')
+            return [mesh], []
+        def tex_decode(*args):
+            events.append('texture_decode')
+            return [voxel]
+        engine = SimpleNamespace(decode_shape_slat=shape_decode, decode_tex_slat=tex_decode, pbr_attr_layout=LAYOUT)
+        shape_slat = SimpleNamespace(clear_spatial_cache=lambda: events.append('release_shape_cache'))
+        tex_slat = SimpleNamespace(clear_spatial_cache=lambda: events.append('release_texture_cache'))
         namespace = dict(torch=torch, SparseTensor=object, List=list, MeshWithVoxel=Output)
         exec(compile(ast.Module(body=[decoder], type_ignores=[]), 'patched-decoder', 'exec'), namespace)
-        output = namespace['decode_latent'](engine, None, None, 1536)
-        self.assertIs(output[0].vertices, mesh.vertices)
-        self.assertIs(output[0].faces, mesh.faces)
+        with patch.object(torch.cuda, 'empty_cache', side_effect=lambda: events.append('release_unused_vram')):
+            output = namespace['decode_latent'](engine, shape_slat, tex_slat, 1536)
+        self.assertEqual(events, ['shape_decode', 'texture_decode', 'release_shape_cache',
+                                  'release_texture_cache', 'release_unused_vram', 'upstream_hole_fill'])
+        self.assertEqual(len(output[0].vertices), 4)
+        self.assertEqual(len(output[0].faces), 2)
+        for actual, expected in zip(output[0].decoded_material_source,
+                                    (mesh.vertices, mesh.faces, mesh.vertex_voxel_coords)):
+            self.assertIs(actual, expected)
         self.assertIs(output[0].attrs, voxel.feats)
-        self.assertIs(output[0].vertex_voxel_coords, mesh.vertex_voxel_coords)
