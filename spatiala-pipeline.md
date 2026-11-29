@@ -103,7 +103,7 @@ Configure a 24 GB endpoint and a 96 GB endpoint with the same image. Inject `HF_
 
 The image builds the runtime from `trellis2/` and `o-voxel/` in this repository. CUDA 12.8, PyTorch CUDA wheels and extension builds include Blackwell support. External CUDA libraries remain build dependencies. Weights and credentials are never embedded in the image. `.dockerignore` restricts the build context to worker/runtime source.
 
-Push relevant code to `main` or manually dispatch the workflow to run CPU checks and build/publish a new image. For the environment-variable workflow, keep Container Image on `ghcr.io/amrnabil12/spatiala-trellis2:latest`, update `commit_id` to the full published SHA, then save/redeploy and test. Startup checks that the pulled image matches before services or weights load. The workflow does not redeploy RunPod automatically.
+Push relevant code to `main` or manually dispatch the workflow to run CPU checks and build/publish a new image. For the environment-variable workflow, keep Container Image on `ghcr.io/amrnabil12/spatiala-trellis2:latest`, update `commit_id` to the published short hash (7+ characters) or full SHA, then save/redeploy and test. Startup checks the prefix against the image's full revision before services or weights load. The workflow does not redeploy RunPod automatically.
 
 Use an immutable published SHA image tag to identify the tested revision. Startup and `/health` report `image_revision`; a `latest` worker launched before publication may still run the previous commit.
 

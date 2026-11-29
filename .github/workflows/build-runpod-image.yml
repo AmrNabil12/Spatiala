@@ -90,4 +90,4 @@ jobs:
           IMAGE: ${{ steps.image.outputs.name }}
           COMMIT_ID: ${{ github.sha }}
         run: |
-          printf 'Container Image: `%s:latest`\n\nEnvironment variable: `commit_id=%s`\n\nSave/redeploy the endpoint after this successful image publication.\n' "$IMAGE" "$COMMIT_ID" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Container Image: `%s:latest`\n\nEnvironment variable: `commit_id=%.7s`\n\nFull image revision: `%s`\n\nSave/redeploy the endpoint after this successful image publication.\n' "$IMAGE" "$COMMIT_ID" "$COMMIT_ID" >> "$GITHUB_STEP_SUMMARY"

@@ -9,14 +9,14 @@ def validate_revision(environment: Mapping[str, str]) -> tuple[str, str | None]:
     actual = environment.get('SPATIALA_REVISION', 'unknown').strip().lower()
     requested = {environment[name].strip().lower() for name in ('commit_id', 'COMMIT_ID', 'commit_ID')
                  if environment.get(name, '').strip()}
-    if len(requested) > 1:
-        raise ValueError('Conflicting commit_id variables; keep one requested commit value.')
     if not requested:
         return actual, None
-    expected = requested.pop()
-    if not re.fullmatch(r'[0-9a-f]{40}', expected):
-        raise ValueError('commit_id must be the full 40-character Git commit hash, without sha-.')
-    if actual != expected:
+    if any(not re.fullmatch(r'[0-9a-f]{7,40}', value) for value in requested):
+        raise ValueError('commit_id must contain 7-40 hexadecimal Git hash characters, without sha-.')
+    expected = max(requested, key=len)
+    if any(not expected.startswith(value) for value in requested):
+        raise ValueError('Conflicting commit_id variables; keep one requested commit value.')
+    if not re.fullmatch(r'[0-9a-f]{40}', actual) or not actual.startswith(expected):
         raise ValueError(
             f'Requested commit_id={expected}, but this image contains image_revision={actual}. '
             'Redeploy the endpoint after that build publishes. For the commit_id workflow, '
