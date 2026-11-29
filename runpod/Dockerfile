@@ -117,13 +117,13 @@ RUN git -C /source apply /tmp/material-sampling.patch
 
 FROM native-deps AS runtime
 # The compiled _C extension remains in the installed package. Overlay only its
-# Python source, including the exact material patch used by the previous build.
+# Python source, including the material-baking patch maintained in this repo.
 COPY --link --from=patched-source /source/trellis2 /opt/TRELLIS.2/trellis2
 COPY --link --from=patched-source /source/o-voxel/o_voxel/ /usr/local/lib/python3.10/dist-packages/o_voxel/
 COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 
 WORKDIR /app
-COPY --link runpod/server.py runpod/opaque_material.py runpod/download_weights.py /app/
+COPY --link runpod/server.py runpod/material_baking.py runpod/download_weights.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
 COPY --link --chmod=755 runpod/start.sh /app/start.sh

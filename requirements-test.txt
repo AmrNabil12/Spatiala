@@ -2,6 +2,8 @@
 Pillow
 httpx
 numpy
+# CI installs the CPU wheel explicitly before resolving these requirements.
+torch>=2.6,<2.8
 scipy
 opencv-python-headless
 fastapi
