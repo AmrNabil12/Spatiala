@@ -59,6 +59,117 @@ for _a in range(7):
 _SUBTRIANGLES.sort(key=lambda item: (item[0], item[1]))
 
 
+def _interpolate_material(samples, weights, layout):
+    """Positive interpolation of PBR channels with opacity-weighted color."""
+    values = (samples * weights[..., None]).sum(1)
+    straight = values[:, layout['base_color']].clone()
+    mass = weights[..., None] * samples[:, :, layout['alpha']]
+    color = (samples[:, :, layout['base_color']] * mass).sum(1) / mass.sum(1).clamp_min(1e-6)
+    values[:, layout['base_color']] = torch.where(mass.sum(1) > 1e-6, color, straight)
+    adjusted = (values[:, layout['base_color']] - straight).abs().amax(1) > 1 / 255
+    return values.clamp(0, 1), adjusted
+
+
+def _seed_surface_vertices(values, supported, observations, vertex_ids, weights, layout):
+    """Use existing visible texels as evidence when a vertex has no voxel data."""
+    mass = values.new_zeros(len(values))
+    sums = values.new_zeros((len(values), values.shape[1] + 3))
+    packed = torch.cat((observations,
+                        observations[:, layout['base_color']] * observations[:, layout['alpha']]), 1)
+    for corner in range(3):
+        ids, weight = vertex_ids[:, corner], weights[:, corner].clamp(0, 1)
+        use = (~supported[ids]) & torch.isfinite(weight) & (weight > 0)
+        mass.index_add_(0, ids[use], weight[use])
+        sums.index_add_(0, ids[use], packed[use] * weight[use, None])
+    seeded = (~supported) & (mass > 0)
+    straight = sums[seeded, :values.shape[1]] / mass[seeded, None]
+    alpha = straight[:, layout['alpha']]
+    premultiplied = sums[seeded, values.shape[1]:] / mass[seeded, None]
+    straight[:, layout['base_color']] = torch.where(
+        alpha > 1e-6, premultiplied / alpha.clamp_min(1e-6), straight[:, layout['base_color']])
+    values[seeded], supported[seeded] = straight.clamp(0, 1), True
+    return int(seeded.sum().item())
+
+
+def complete_material_on_mesh(vertices, faces, values, supported, target_vertices, target_weights, layout):
+    """Extend a partial material field along mesh edges with fixed boundaries.
+
+    Solve a positive, inverse-edge-length graph Laplacian only for unsupported
+    vertices. Components without any supported boundary remain unsupported.
+    Vertex IDs refer to the mesh before UV splitting, so UV islands cannot
+    borrow from unrelated islands but a geometric UV seam stays connected.
+    """
+    from scipy.sparse import coo_matrix, diags
+    from scipy.sparse.csgraph import connected_components
+    from scipy.sparse.linalg import spsolve
+
+    result, valid = values.clone(), supported.clone()
+    missing = (~valid).nonzero().flatten()
+    initial_missing = len(missing)
+    if initial_missing:
+        positions = vertices.detach().cpu().double().numpy()
+        # Only faces incident to an unknown vertex contribute to this system.
+        incident = faces[(~valid[faces.long()]).any(1)].detach().cpu().long().numpy()
+        edges = np.concatenate((incident[:, [0, 1]], incident[:, [1, 2]], incident[:, [2, 0]]))
+        edges = np.unique(np.sort(edges, axis=1), axis=0)
+        lengths = np.linalg.norm(positions[edges[:, 0]] - positions[edges[:, 1]], axis=1)
+        keep = np.isfinite(lengths) & (lengths > 0)
+        edges, lengths = edges[keep], lengths[keep]
+        boundary = valid.cpu().numpy()
+        unknown = missing.cpu().numpy()
+        index = np.full(len(values), -1, dtype=np.int64)
+        index[unknown] = np.arange(len(unknown))
+        # Directed rows always start at an unknown; their other endpoint can
+        # be either an unknown or an immutable Dirichlet boundary vertex.
+        rows = np.concatenate((edges[:, 0], edges[:, 1]))
+        cols = np.concatenate((edges[:, 1], edges[:, 0]))
+        weights = np.concatenate((1 / lengths, 1 / lengths))
+        keep = ~boundary[rows]
+        rows, cols, weights = index[rows[keep]], cols[keep], weights[keep]
+        internal = ~boundary[cols]
+        adjacency = coo_matrix((weights[internal], (rows[internal], index[cols[internal]])),
+                               shape=(len(unknown), len(unknown))).tocsr()
+        degree = np.bincount(rows, weights=weights, minlength=len(unknown))
+        boundary_mass = np.bincount(rows[~internal], weights=weights[~internal], minlength=len(unknown))
+        count, components = connected_components(adjacency, directed=False)
+        anchored = np.bincount(components, weights=boundary_mass, minlength=count) > 0
+        solve = anchored[components]
+        if solve.any():
+            # Solve straight channels and premultiplied RGB together. Dividing
+            # by solved alpha afterwards avoids dark transparent boundaries.
+            packed = torch.cat((values, values[:, layout['base_color']] * values[:, layout['alpha']]), 1)
+            source = packed.detach().cpu().double().numpy()
+            rhs = np.zeros((len(unknown), source.shape[1]), dtype=np.float64)
+            np.add.at(rhs, rows[~internal], weights[~internal, None] * source[cols[~internal]])
+            laplacian = diags(degree) - adjacency
+            system = laplacian[solve][:, solve].tocsc()
+            solved = spsolve(system, rhs[solve])
+            residual = system @ solved - rhs[solve]
+            accurate = np.isfinite(solved).all() and np.all(
+                np.abs(residual) <= 1e-8 * np.maximum(1, np.abs(rhs[solve])))
+            if not accurate:
+                raise RuntimeError('Surface material reconstruction did not converge to a finite solution.')
+            solved = torch.as_tensor(solved, device=values.device, dtype=values.dtype)
+            channels = values.shape[1]
+            straight = solved[:, :channels].clone()
+            alpha = straight[:, layout['alpha']]
+            straight[:, layout['base_color']] = torch.where(
+                alpha > 1e-6, solved[:, channels:channels + 3] / alpha.clamp_min(1e-6),
+                straight[:, layout['base_color']])
+            recovered = missing[torch.as_tensor(solve, device=missing.device)]
+            result[recovered], valid[recovered] = straight.clamp(0, 1), True
+    weights = target_weights.clamp(0, 1)
+    well_formed = torch.isfinite(target_weights).all(1)
+    well_formed &= (target_weights >= -1e-4).all(1) & (target_weights <= 1 + 1e-4).all(1)
+    well_formed &= (target_weights.sum(1) - 1).abs() <= 1e-4
+    weights = weights / weights.sum(1, keepdim=True).clamp_min(1e-12)
+    good = well_formed & (valid[target_vertices] | (weights == 0)).all(1)
+    samples, adjusted = _interpolate_material(result[target_vertices], weights, layout)
+    report = dict(surface_vertex_missing=initial_missing,
+                  surface_vertex_unanchored=int((~valid).sum().item()))
+    return samples, good, adjusted, report
+
+
 def _recover_source_triangles(points, triangles, barycentric, voxel_size, layout, query):
     """Interpolate supported face landmarks; never extrapolate past that face."""
     work, positions = triangles.double(), points.double()
@@ -108,14 +219,9 @@ def _recover_source_triangles(points, triangles, barycentric, voxel_size, layout
                 continue
             weights = (weights / weights.sum(1, keepdim=True)).float()
             values = samples[rows][:, indices]
-            interpolated = (values * weights[..., None]).sum(1)
-            straight_color = interpolated[:, layout['base_color']].clone()
-            mass = weights[..., None] * values[:, :, layout['alpha']]
-            color = (values[:, :, layout['base_color']] * mass).sum(1) / mass.sum(1).clamp_min(1e-6)
-            interpolated[:, layout['base_color']] = torch.where(mass.sum(1) > 1e-6, color, interpolated[:, layout['base_color']])
-            result[rows], good[rows] = interpolated.clamp(0, 1), True
-            altered[rows] = adjusted[rows][:, indices].any(1) | (
-                (interpolated[:, layout['base_color']] - straight_color).abs().amax(1) > 1 / 255)
+            interpolated, reweighted = _interpolate_material(values, weights, layout)
+            result[rows], good[rows] = interpolated, True
+            altered[rows] = adjusted[rows][:, indices].any(1) | reweighted
     return result, good, altered
 
 
@@ -123,7 +229,7 @@ def _recover_source_triangles(points, triangles, barycentric, voxel_size, layout
 def bake_material_samples(
     attributes, coords, layout, *, grid_size, projected_positions,
     surface_positions, source_triangles, source_barycentrics, aabb_min, voxel_size,
-    chunk_size=524288,
+    chunk_size=524288, surface_context=None,
 ):
     """Use packed occupancy and premultiplied color with a reusable sparse grid.
 
@@ -156,7 +262,8 @@ def bake_material_samples(
                   clamped_voxels=int((finite & ((source < 0) | (source > 1)).any(dim=1)).sum().item()),
                   source_channel_min=bounds.amin(dim=0).tolist(), source_channel_max=bounds.amax(dim=0).tolist(),
                   out_of_bounds_voxels=sampler.out_of_bounds,
-                  primary_missing=0, surface_recovered=0, normal_recovered=0, triangle_recovered=0)
+                  covered_texels=len(values), primary_missing=0, surface_recovered=0,
+                  normal_recovered=0, triangle_recovered=0, surface_graph_recovered=0)
     del clean, source, bounds
     epsilon = 1e-6
 
@@ -221,6 +328,29 @@ def bake_material_samples(
             good[missing[found]] = True
             report['normal_recovered'] += int(found.sum().item())
         values[start:end], valid[start:end], changed[start:end] = block, good, altered
+    missing = (~valid).nonzero().flatten()
+    if len(missing) and surface_context is not None:
+        # The exporter provides topology lazily, only when local probes and
+        # source-face interpolation could not cover every visible texel.
+        vertices, projected, faces, target_vertices, target_weights, observations = surface_context(missing)
+        vertex_values, vertex_valid, _ = query(projected)
+        absent = (~vertex_valid).nonzero().flatten()
+        if len(absent):
+            recovered, found, _ = query(vertices[absent])
+            vertex_values[absent[found]], vertex_valid[absent[found]] = recovered[found], True
+        vertex_missing = int((~vertex_valid).sum().item())
+        seeded = 0
+        if vertex_missing:
+            rows, ids, weights = observations(vertex_valid, valid)
+            seeded = _seed_surface_vertices(vertex_values, vertex_valid, values[rows], ids, weights, layout)
+        recovered, found, adjusted, details = complete_material_on_mesh(
+            vertices, faces, vertex_values, vertex_valid, target_vertices, target_weights, layout)
+        values[missing[found]], valid[missing[found]] = recovered[found], True
+        changed[missing[found]] = adjusted[found]
+        report.update(details)
+        report['surface_vertex_missing'] = vertex_missing
+        report['surface_vertex_seeded'] = seeded
+        report['surface_graph_recovered'] = int(found.sum().item())
     report['opacity_reweighted'] = int(changed.sum().item())
     report['zero_alpha_samples'] = int((valid & (values[:, alpha].flatten() <= epsilon)).sum().item())
     report['unresolved'] = int((~valid).sum().item())

@@ -6,7 +6,7 @@
 -from flex_gemm.ops.grid_sample import grid_sample_3d
  import nvdiffrast.torch as dr
  import cumesh
-@@ -256,18 +255,28 @@
+@@ -256,18 +255,53 @@
      valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
      
 -    # Trilinear sampling from the attribute volume (Color, Material props)
@@ -19,11 +19,35 @@
 -        mode='trilinear',
 +    # Sample straight PBR channels, premultiplied RGB, and explicit occupancy.
 +    from material_baking import bake_material_samples, pad_material_edges
++
++    def surface_context(missing):
++        # Keep original mesh vertex IDs across UV seams. Raster IDs address
++        # out_faces; mapping through out_vmaps restores geometric adjacency.
++        surface_vertices = mesh.read()[0].to(device=attr_volume.device)
++        surface_faces = out_vmaps.long()[out_faces.long()]
++        _, vertex_face, vertex_uvw = bvh.unsigned_distance(surface_vertices, return_uvw=True)
++        projected_vertices = (vertices[faces[vertex_face.long()]] * vertex_uvw[..., None]).sum(1)
++        pixels = mask.flatten().nonzero().flatten()[missing]
++        raster_samples = rast[0].reshape(-1, 4)[pixels]
++        targets = surface_faces[raster_samples[:, 3].long() - 1]
++        weights = torch.cat((raster_samples[:, :2], 1 - raster_samples[:, :2].sum(1, keepdim=True)), 1)
++
++        def observations(vertex_supported, texel_supported):
++            incident = (~vertex_supported[surface_faces]).any(1)
++            covered = mask.flatten().nonzero().flatten()
++            face_ids = rast[0, ..., 3].flatten()[covered].long() - 1
++            rows = (texel_supported & incident[face_ids]).nonzero().flatten()
++            samples = rast[0].reshape(-1, 4)[covered[rows]]
++            barycentrics = torch.cat((samples[:, :2], 1 - samples[:, :2].sum(1, keepdim=True)), 1)
++            return rows, surface_faces[face_ids[rows]], barycentrics
++
++        return surface_vertices, projected_vertices, surface_faces, targets, weights, observations
++
 +    sampled, supported, bake_report = bake_material_samples(
 +        attr_volume, coords, attr_layout, grid_size=grid_size,
 +        projected_positions=valid_pos, surface_positions=pos[mask],
 +        source_triangles=orig_tri_verts, source_barycentrics=uvw, aabb_min=aabb[0],
-+        voxel_size=voxel_size,
++        voxel_size=voxel_size, surface_context=surface_context,
      )
 -    if use_tqdm:
 -        pbar.update(1)
@@ -35,7 +59,8 @@
 +    if not supported.all().item():
 +        raise RuntimeError(
 +            f"Material bake has {bake_report['unresolved']} unsupported visible texels "
-+            "after source-triangle and quantization recovery; refusing to export missing material as black."
++            "after local and connected-surface reconstruction; "
++            "remaining texels have no supported surface reconstruction."
 +        )
 +    attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1],
 +                        device=attr_volume.device, dtype=torch.float32)
@@ -48,7 +73,7 @@
 +
      # --- Texture Post-Processing & Material Construction ---
      if use_tqdm:
-@@ -294,4 +303,5 @@
+@@ -294,4 +328,5 @@
      # Create PBR material
      # Standard PBR packs Metallic and Roughness into Blue and Green channels
 +    pad_material_edges((base_color, metallic, roughness, alpha), mask)
