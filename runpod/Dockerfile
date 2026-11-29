@@ -128,7 +128,9 @@ COPY --link runpod/server.py runpod/material_baking.py runpod/download_weights.p
 # the mode during COPY avoids a RUN that would materialize the large base image.
 COPY --link --chmod=755 runpod/start.sh /app/start.sh
 
-ENV PYTHONPATH=/opt/TRELLIS.2:/app \
+ARG SPATIALA_REVISION=unknown
+ENV SPATIALA_REVISION=${SPATIALA_REVISION} \
+    PYTHONPATH=/opt/TRELLIS.2:/app \
     OPENCV_IO_ENABLE_OPENEXR=1 \
     PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.8 \
     FLEX_GEMM_AUTOSAVE_AUTOTUNE_CACHE=1 \

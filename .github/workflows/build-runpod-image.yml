@@ -82,4 +82,6 @@ jobs:
             type=registry,ref=${{ steps.image.outputs.name }}:buildcache
             type=registry,ref=${{ steps.image.outputs.legacy_cache }}
           cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max
-          build-args: MAX_JOBS=2
+          build-args: |
+            MAX_JOBS=2
+            SPATIALA_REVISION=${{ github.sha }}

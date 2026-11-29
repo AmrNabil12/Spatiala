@@ -48,6 +48,8 @@ The client submits an image and parameters to `POST /jobs`, retries transient st
 
 The upstream runtime performs image conditioning and background removal, sparse-structure sampling, shape sampling, texture sampling, geometry decoding and material decoding. Cascade pipelines use a low-resolution shape stage before the higher-resolution stages. There is one serving path; no character-specific masks, forced precision changes or alternate low-memory exporter is selected.
 
+Large decoder LayerNorm inputs use safe row batches through `trellis2/modules/norm.py`. This avoids 32-bit CUDA indexing overflow in the pinned PyTorch version when feature tensors exceed four billion elements. The same per-row normalization, precision and complete voxel count are retained; smaller inputs keep the original call. This fixes computation before export rather than smoothing corrupted material afterwards.
+
 `TRELLIS2_MAX_NUM_TOKENS` defaults to **81920**. Upstream logic can select a smaller internal geometry resolution if an image exceeds that budget. The worker logs the decoded resolution. Raising this budget increases memory demand and should be evaluated on the target GPU. A 96 GB device provides headroom but does not make every input fit at arbitrary settings.
 
 The seed defaults to **42**. It controls random sampling for comparison runs; it is not a quality setting. Hold the input, seed, model revision and export settings fixed when comparing changes. Bitwise equality is not promised across GPU architectures or dependency versions.
@@ -60,7 +62,7 @@ Spatiala's material bake is implemented in `runpod/material_baking.py`, connecte
 
 1. Raw PBR values, opacity-weighted RGB and explicit source occupancy are sampled together. This distinguishes missing data from valid black or transparent samples. Source values must be finite and are constrained to the physical [0, 1] range.
 2. Color interpolation accounts for opacity before converting back to straight RGB, preventing transparent black neighbors from darkening visible colors. Fully opaque fields retain upstream interpolation within floating-point tolerance. Alpha is not replaced by an opaque-surface heuristic.
-3. A reusable 64-bit sparse index performs normalized eight-corner lookups. Unsupported queries use displayed-surface recovery and source-face interpolation from supported vertices, edge midpoints and the centroid. Half-voxel normal probes account for quantization. If a gap spans faces, material completion follows connected geometric mesh edges, with sampled vertices and supported texels as fixed boundary evidence. Only unsupported texels are interpolated from the completed field; separate surface components do not exchange material. A component without any material evidence still produces an explicit export error. UV background inpainting and edge padding remain separate from visible-surface validity.
+3. A reusable 64-bit sparse index performs normalized eight-corner lookups. Unsupported queries use displayed-surface recovery and source-face interpolation from supported vertices, edge midpoints and the centroid. Recovery requires an enclosing supported subtriangle; it does not extrapolate outside the source face or search for a similar color. Half-voxel normal probes account for quantization. Export fails explicitly if any covered texel still lacks a supported reconstruction. UV background inpainting and edge padding remain separate from visible-surface validity.
 
 The patch also releases decoder intermediates before CuMesh connectivity allocation. It is applied during Docker build and checked in CI. Diagnostics distinguish source-field issues, recovery and color reweighting. Generated opaque black markings can remain, and the upstream `OPAQUE` export mode remains in use. Synthetic tests do not establish perfect image quality for every input; actual output comparisons are required.
 
@@ -100,6 +102,8 @@ Configure a 24 GB endpoint and a 96 GB endpoint with the same image. Inject `HF_
 The image builds the runtime from `trellis2/` and `o-voxel/` in this repository. CUDA 12.8, PyTorch CUDA wheels and extension builds include Blackwell support. External CUDA libraries remain build dependencies. Weights and credentials are never embedded in the image. `.dockerignore` restricts the build context to worker/runtime source.
 
 Push relevant code to `main` or manually dispatch the workflow to run CPU checks and build/publish a new image. After publication, update the RunPod image reference (or `IMAGE_REV` if your template uses it) and test. The workflow does not redeploy RunPod automatically.
+
+Use an immutable published SHA image tag to identify the tested revision. Startup and `/health` report `image_revision`; a `latest` worker launched before publication may still run the previous commit.
 
 ## Project scope and next stages
 

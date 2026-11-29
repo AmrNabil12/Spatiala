@@ -6,7 +6,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -306,11 +305,6 @@ class SparseMaterialGridTests(unittest.TestCase):
 class ExportPatchTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Import the CPU solver before patch.dict temporarily aliases the
-        # worker module; restoring sys.modules must not unload lazy SciPy types.
-        import scipy.sparse.csgraph
-        import scipy.sparse.linalg
-
         cls.directory = tempfile.TemporaryDirectory(prefix='spatiala-bake-patch-')
         cls.addClassCleanup(cls.directory.cleanup)
         source = Path(cls.directory.name)
@@ -327,8 +321,7 @@ class ExportPatchTests(unittest.TestCase):
         exporter = (source / 'o-voxel/o_voxel/postprocess.py').read_text(encoding='utf-8')
         block = exporter[exporter.index('    # Sample straight PBR'):exporter.index('    # --- Texture Post-Processing')]
         definition = ('def execute(attr_volume, coords, attr_layout, grid_size, valid_pos, pos, mask, '
-                      'orig_tri_verts, uvw, aabb, voxel_size, texture_size, verbose=False, use_tqdm=False, '
-                      'mesh=None, bvh=None, vertices=None, faces=None, out_faces=None, out_vmaps=None, rast=None):\n'
+                      'orig_tri_verts, uvw, aabb, voxel_size, texture_size, verbose=False, use_tqdm=False):\n'
                       + block + '    return attrs, bake_report\n')
         namespace = {'torch': torch}
         exec(compile(definition, 'patched-exporter', 'exec'), namespace)
@@ -337,21 +330,13 @@ class ExportPatchTests(unittest.TestCase):
     def invoke(self, point):
         mask = torch.tensor([[True, False], [False, False]])
         positions = torch.tensor(point).repeat(2, 2, 1)
-        triangle = torch.tensor([[point, [point[0] + .1, point[1], point[2]],
-                                  [point[0], point[1] + .1, point[2]]]])
-        faces = torch.tensor([[0, 1, 2]])
-        raster = torch.zeros(1, 2, 2, 4)
-        raster[0, 0, 0] = torch.tensor([1., 0, 0, 1.])
+        triangle = torch.tensor([[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]])
         with patch.dict(sys.modules, {'material_baking': material_baking}):
             return self.execute(torch.tensor([[0., 0., 0., .5, .5, 1.]]), torch.tensor([[0, 0, 0]]),
                                 LAYOUT, torch.tensor([8, 8, 8]), torch.tensor([point]), positions, mask,
-                                triangle, torch.tensor([[1., 0, 0]]),
+                                triangle, torch.tensor([[1 - point[0] - point[1], point[0], point[1]]]),
                                 torch.tensor([[0., 0., 0.], [8., 8., 8.]]),
-                                torch.ones(3), 2, mesh=SimpleNamespace(read=lambda: (triangle[0], faces)),
-                                bvh=SimpleNamespace(unsigned_distance=lambda points, **kw:
-                                    (None, torch.zeros(3, dtype=torch.int64), torch.eye(3))),
-                                vertices=triangle[0], faces=faces, out_faces=faces,
-                                out_vmaps=torch.arange(3), rast=raster)
+                                torch.ones(3), 2)
 
     def test_actual_export_block_rejects_unrecoverable_visible_samples(self):
         with self.assertRaisesRegex(RuntimeError, 'unsupported visible texels'):
@@ -375,52 +360,4 @@ class ExportPatchTests(unittest.TestCase):
                                          torch.tensor([[0., 0., 0.], [8., 8., 8.]]), torch.ones(3), 2)
         torch.testing.assert_close(baked[0, 0, :3], torch.tensor([1/3, 1/3, 1/3]))
         self.assertEqual(report['triangle_recovered'], 1)
-        self.assertEqual(report['unresolved'], 0)
-
-    def test_actual_surface_context_maps_uv_vertices_and_raster_barycentrics(self):
-        vertices = torch.tensor([[.5, .5, .5], [6.5, .5, .5], [.5, 6.5, .5]])
-        faces = torch.tensor([[0, 1, 2]])
-        mask = torch.tensor([[True, False], [False, False]])
-        raster = torch.zeros(1, 2, 2, 4)
-        raster[0, 0, 0] = torch.tensor([.2, .3, 0., 1.])
-        attrs = torch.tensor([[1., 0, 0, .5, .5, 1], [0, 1., 0, .5, .5, 1], [0, 0, 1., .5, .5, 1]])
-        # Force the source-local probes to miss, then exercise the real lazy
-        # callback with duplicated/reordered UV vertices and known geometry.
-        with patch.dict(sys.modules, {'material_baking': material_baking}):
-            baked, report = self.execute(attrs, torch.tensor([[0, 0, 0], [6, 0, 0], [0, 6, 0]]), LAYOUT,
-                torch.tensor([8, 8, 8]), torch.tensor([[7., 7, 7]]), torch.full((2, 2, 3), 2.5), mask,
-                torch.full((1, 3, 3), 7.), torch.full((1, 3), 1/3),
-                torch.tensor([[0., 0., 0.], [8., 8., 8.]]), torch.ones(3), 2,
-                mesh=SimpleNamespace(read=lambda: (vertices, faces)),
-                bvh=SimpleNamespace(unsigned_distance=lambda points, **kw:
-                    (None, torch.zeros(3, dtype=torch.int64), torch.eye(3))),
-                vertices=vertices, faces=faces, out_faces=torch.tensor([[3, 4, 5]]),
-                out_vmaps=torch.tensor([2, 0, 1, 1, 2, 0]), rast=raster)
-        torch.testing.assert_close(baked[0, 0, :3], torch.tensor([.5, .2, .3]))
-        self.assertEqual(report['surface_graph_recovered'], 1)
-        self.assertEqual(report['unresolved'], 0)
-
-    def test_actual_surface_context_uses_known_texels_when_vertex_samples_are_missing(self):
-        vertices = torch.tensor([[.5, .5, .5], [6.5, .5, .5], [.5, 6.5, .5]])
-        faces = torch.tensor([[0, 1, 2]])
-        points = torch.tensor([[2.5, 2.5, .5], [1.5, 1.5, .5]])
-        mask = torch.tensor([[True, True], [False, False]])
-        raster = torch.zeros(1, 2, 2, 4)
-        raster[0, 0, 0] = torch.tensor([1/3, 1/3, 0., 1.])
-        raster[0, 0, 1] = torch.tensor([2/3, 1/6, 0., 1.])
-        color = torch.tensor([[.2, .4, .6, .2, .3, 1.]])
-        positions = torch.zeros(2, 2, 3)
-        positions[mask] = points
-        with patch.dict(sys.modules, {'material_baking': material_baking}):
-            baked, report = self.execute(color, torch.tensor([[2, 2, 0]]), LAYOUT,
-                torch.tensor([8, 8, 8]), points, positions, mask,
-                vertices.unsqueeze(0).expand(2, -1, -1), torch.tensor([[1/3] * 3, [2/3, 1/6, 1/6]]),
-                torch.tensor([[0., 0., 0.], [8., 8., 8.]]), torch.ones(3), 2,
-                mesh=SimpleNamespace(read=lambda: (vertices, faces)),
-                bvh=SimpleNamespace(unsigned_distance=lambda points, **kw:
-                    (None, torch.zeros(3, dtype=torch.int64), torch.eye(3))),
-                vertices=vertices, faces=faces, out_faces=faces, out_vmaps=torch.arange(3), rast=raster)
-        torch.testing.assert_close(baked[mask], color.expand(2, -1))
-        self.assertEqual(report['surface_vertex_seeded'], 3)
-        self.assertEqual(report['surface_graph_recovered'], 1)
         self.assertEqual(report['unresolved'], 0)

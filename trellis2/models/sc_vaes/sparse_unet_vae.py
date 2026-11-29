@@ -5,7 +5,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from ...modules.utils import convert_module_to_f16, convert_module_to_f32, zero_module
 from ...modules import sparse as sp
-from ...modules.norm import LayerNorm32
+from ...modules.norm import LayerNorm32, layer_norm
 
 
 class SparseResBlock3d(nn.Module):
@@ -377,7 +377,7 @@ class SparseUnetVaeEncoder(nn.Module):
             for j, block in enumerate(res):
                 h = block(h)
         h = h.type(x.dtype)
-        h = h.replace(F.layer_norm(h.feats, h.feats.shape[-1:]))
+        h = h.replace(layer_norm(h.feats, h.feats.shape[-1:]))
         h = self.to_latent(h)
         
         # Sample from the posterior distribution
@@ -496,7 +496,7 @@ class SparseUnetVaeDecoder(nn.Module):
                 else:
                     h = block(h)
         h = h.type(x.dtype)
-        h = h.replace(F.layer_norm(h.feats, h.feats.shape[-1:]))
+        h = h.replace(layer_norm(h.feats, h.feats.shape[-1:]))
         h = self.output_layer(h)
         if self.training and self.pred_subdiv:
             return h, subs_gt, subs
@@ -519,4 +519,3 @@ class SparseUnetVaeDecoder(nn.Module):
                     h, sub = block(h)
                 else:
                     h = block(h)
-       

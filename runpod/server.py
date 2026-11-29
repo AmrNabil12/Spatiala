@@ -154,7 +154,8 @@ class Trellis2Engine:
             self.gpu_name = properties.name
             self.vram_gb = round(properties.total_memory / 1024**3, 2)
             build = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:10]
-            log.info("Detected GPU: %s (%.2f GiB), server_build=%s", self.gpu_name, self.vram_gb, build)
+            log.info("Detected GPU: %s (%.2f GiB), server_build=%s, image_revision=%s",
+                     self.gpu_name, self.vram_gb, build, os.environ.get("SPATIALA_REVISION", "unknown"))
             self.stage = "downloading_or_loading_weights"
             token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
             if token:
@@ -184,6 +185,7 @@ class Trellis2Engine:
                 "status": self.status, "stage": self.stage, "error": self.error,
                 "model_id": self.model_id, "gpu": self.gpu_name, "vram_gb": self.vram_gb,
                 "low_vram": self.low_vram, "load_time_s": self.load_time_s,
+                "image_revision": os.environ.get("SPATIALA_REVISION", "unknown"),
             }
 
     def _release_vram(self, offload_models: bool = False) -> None:
