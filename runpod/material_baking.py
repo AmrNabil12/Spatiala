@@ -3,13 +3,129 @@ import numpy as np
 import torch
 
 
+class SparseMaterialGrid:
+    """Reuse a 64-bit sparse index for every eight-corner interpolation batch."""
+
+    def __init__(self, features, coords, dimensions):
+        self.features = features
+        self.dimensions = dimensions.to(device=coords.device, dtype=torch.int64)
+        if len(coords) != len(features) or coords.ndim != 2 or coords.shape[1] != 3:
+            raise ValueError("Material voxel coordinates must be Nx3 and match the attributes.")
+        in_bounds = ((coords >= 0) & (coords < self.dimensions)).all(dim=1)
+        self.out_of_bounds = int((~in_bounds).sum().item())
+        rows = in_bounds.nonzero().flatten() if self.out_of_bounds else None
+        source = coords if rows is None else coords[rows]
+        if not len(source):
+            raise ValueError("No material voxel coordinates lie inside the decoded grid.")
+        keys = (source[:, 0].long() * self.dimensions[1] + source[:, 1]) * self.dimensions[2] + source[:, 2]
+        self.keys, order = torch.sort(keys)
+        self.rows = order if rows is None else rows[order]
+        if (self.keys[1:] == self.keys[:-1]).any().item():
+            raise ValueError("Decoded material voxel coordinates must be unique.")
+        self.offsets = torch.tensor([[i & 1, (i >> 1) & 1, (i >> 2) & 1] for i in range(8)],
+                                    device=coords.device)
+
+    def sample(self, points, chunk_size):
+        result = self.features.new_empty((len(points), self.features.shape[1]))
+        for start in range(0, len(points), chunk_size):
+            query = points[start:start + chunk_size]
+            base = torch.floor(query - .5).long()
+            neighbors = base[:, None, :] + self.offsets
+            inside = ((neighbors >= 0) & (neighbors < self.dimensions)).all(dim=2)
+            keys = (neighbors[..., 0] * self.dimensions[1] + neighbors[..., 1]) * self.dimensions[2] + neighbors[..., 2]
+            slots = torch.searchsorted(self.keys, keys.contiguous())
+            candidate = slots.clamp_max(len(self.keys) - 1)
+            present = inside & (slots < len(self.keys)) & (self.keys[candidate] == keys)
+            fraction = query - (base.float() + .5)
+            weights = torch.where(self.offsets.bool()[None], fraction[:, None], 1 - fraction[:, None]).prod(dim=2)
+            weights = torch.where(present, weights, 0)
+            weights /= weights.sum(dim=1, keepdim=True).clamp_min(1e-12)
+            values = self.features[self.rows[candidate]]
+            result[start:start + len(query)] = (values * weights[..., None]).sum(dim=1)
+        return result
+
+
+# Supported subtriangles cover a hole using only points on its source face.
+_ANCHORS = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1],
+                     [.5, .5, 0], [0, .5, .5], [.5, 0, .5], [1/3, 1/3, 1/3]])
+_SUBTRIANGLES = []
+for _a in range(7):
+    for _b in range(_a + 1, 7):
+        for _c in range(_b + 1, 7):
+            _matrix = _ANCHORS[[_a, _b, _c]].T
+            _area = abs(np.linalg.det(_matrix))
+            if _area > 1e-12:
+                _SUBTRIANGLES.append((round(_area, 12), (_a, _b, _c), np.linalg.inv(_matrix)))
+_SUBTRIANGLES.sort(key=lambda item: (item[0], item[1]))
+
+
+def _recover_source_triangles(points, triangles, barycentric, voxel_size, layout, query):
+    """Interpolate supported face landmarks; never extrapolate past that face."""
+    work, positions = triangles.double(), points.double()
+    edge1, edge2 = work[:, 1] - work[:, 0], work[:, 2] - work[:, 0]
+    # Reuse BVH barycentrics. Re-solving them from rounded 3D positions is
+    # ill-conditioned on the very thin triangles common around fine edges.
+    barycentric = barycentric.double()
+    cross = torch.linalg.cross(edge1, edge2, dim=1)
+    area_squared = cross.square().sum(1)
+    stable = torch.isfinite(work).all(dim=(1, 2)) & torch.isfinite(positions).all(dim=1)
+    stable &= (area_squared > 0) & torch.isfinite(barycentric).all(1)
+    stable &= (barycentric.sum(1) - 1).abs() <= 1e-4
+    stable &= (barycentric >= -1e-4).all(1) & (barycentric <= 1 + 1e-4).all(1)
+    projected = (work * barycentric[..., None]).sum(1)
+    stable &= (projected - positions).norm(dim=1) <= voxel_size.min() * .01
+    barycentric = barycentric.clamp(0, 1)
+    barycentric /= barycentric.sum(1, keepdim=True).clamp_min(1e-12)
+    anchors = torch.tensor(_ANCHORS, device=points.device, dtype=points.dtype)
+    locations = torch.einsum('kv,nvd->nkd', anchors, triangles)
+    samples, supported, adjusted = query(locations.flatten(0, 1))
+    samples = samples.reshape(len(points), 7, -1)
+    supported, adjusted = supported.reshape(-1, 7), adjusted.reshape(-1, 7)
+    result = samples.new_zeros((len(points), samples.shape[2]))
+    good, altered = stable & False, stable & False
+    normal = (cross / area_squared.sqrt().clamp_min(torch.finfo(torch.float64).tiny)[:, None]).float()
+    for recovery_pass in range(2):
+        if recovery_pass:
+            # Exact on-face anchors take priority. Offset only the unresolved
+            # faces, to account for source-voxel quantization at their boundary.
+            for sign in (.5, -.5):
+                face, landmark = ((~supported) & stable[:, None] & ~good[:, None]).nonzero(as_tuple=True)
+                if not len(face):
+                    break
+                recovered, found, reweighted = query(locations[face, landmark] + sign * voxel_size.min() * normal[face])
+                samples[face[found], landmark[found]] = recovered[found]
+                adjusted[face[found], landmark[found]] = reweighted[found]
+                supported[face[found], landmark[found]] = True
+        for _, indices, inverse in _SUBTRIANGLES:
+            rows = (stable & ~good & supported[:, indices].all(1)).nonzero().flatten()
+            if not len(rows):
+                continue
+            transform = torch.tensor(inverse, device=points.device, dtype=torch.float64)
+            weights = barycentric[rows] @ transform.T
+            enclosed = (weights >= -1e-4).all(1) & (weights <= 1 + 1e-4).all(1)
+            rows, weights = rows[enclosed], weights[enclosed].clamp(0, 1)
+            if not len(rows):
+                continue
+            weights = (weights / weights.sum(1, keepdim=True)).float()
+            values = samples[rows][:, indices]
+            interpolated = (values * weights[..., None]).sum(1)
+            straight_color = interpolated[:, layout['base_color']].clone()
+            mass = weights[..., None] * values[:, :, layout['alpha']]
+            color = (values[:, :, layout['base_color']] * mass).sum(1) / mass.sum(1).clamp_min(1e-6)
+            interpolated[:, layout['base_color']] = torch.where(mass.sum(1) > 1e-6, color, interpolated[:, layout['base_color']])
+            result[rows], good[rows] = interpolated.clamp(0, 1), True
+            altered[rows] = adjusted[rows][:, indices].any(1) | (
+                (interpolated[:, layout['base_color']] - straight_color).abs().amax(1) > 1 / 255)
+    return result, good, altered
+
+
 @torch.inference_mode()
 def bake_material_samples(
     attributes, coords, layout, *, grid_size, projected_positions,
-    surface_positions, source_triangles, aabb_min, voxel_size, grid_sample,
+    surface_positions, source_triangles, source_barycentrics, aabb_min, voxel_size,
     chunk_size=524288,
 ):
-    """Use packed occupancy and premultiplied color in the existing GPU sampler.
+    """Use packed occupancy and premultiplied color with a reusable sparse grid.
 
     Return straight RGB for glTF, the sampled alpha/PBR channels, an explicit
     validity mask, and diagnostic counts. Recovery only touches unsupported
@@ -30,16 +146,18 @@ def bake_material_samples(
     clean = torch.where(finite[:, None], source, 0).clamp(0, 1)
     # Keep raw channels as well: fully transparent colors remain representable.
     packed = torch.cat((clean, clean[:, color] * clean[:, alpha], finite[:, None].float()), dim=1).contiguous()
-    sample_coords = torch.cat((torch.zeros_like(coords[:, :1]), coords), dim=1).contiguous()
     channels = source.shape[1]
-    shape = torch.Size([1, channels + 4, *grid_size.tolist()])
+    sampler = SparseMaterialGrid(packed, coords, grid_size)
     values = torch.zeros((len(projected_positions), channels), device=device, dtype=torch.float32)
     valid = torch.zeros(len(projected_positions), dtype=torch.bool, device=device)
     changed = torch.zeros_like(valid)
-    report = dict(nonfinite_voxels=int((~finite).sum().item()),
+    bounds = source if finite.all().item() else source[finite]
+    report = dict(total_voxels=len(source), nonfinite_voxels=int((~finite).sum().item()),
                   clamped_voxels=int((finite & ((source < 0) | (source > 1)).any(dim=1)).sum().item()),
-                  primary_missing=0, surface_recovered=0, normal_recovered=0)
-    del clean, source
+                  source_channel_min=bounds.amin(dim=0).tolist(), source_channel_max=bounds.amax(dim=0).tolist(),
+                  out_of_bounds_voxels=sampler.out_of_bounds,
+                  primary_missing=0, surface_recovered=0, normal_recovered=0, triangle_recovered=0)
+    del clean, source, bounds
     epsilon = 1e-6
 
     def query(points):
@@ -49,11 +167,7 @@ def bake_material_samples(
         rows = torch.isfinite(points).all(dim=1).nonzero().flatten()
         if not len(rows):
             return result, supported, reweighted
-        samples = grid_sample(
-            packed, sample_coords, shape=shape,
-            grid=((points[rows] - aabb_min) / voxel_size).reshape(1, -1, 3).contiguous(),
-            mode='trilinear',
-        ).reshape(-1, channels + 4).float()
+        samples = sampler.sample(((points[rows] - aabb_min) / voxel_size).contiguous(), chunk_size)
         support = samples[:, -1:]
         usable = (support[:, 0] > epsilon) & torch.isfinite(samples).all(dim=1)
         # FlexGEMM already normalizes occupied neighbors. A denominator below
@@ -82,6 +196,15 @@ def bake_material_samples(
             altered[missing[found]] = adjusted[found]
             good[missing[found]] = True
             report['surface_recovered'] += int(found.sum().item())
+        missing = (~good).nonzero().flatten()
+        if len(missing):
+            recovered, found, adjusted = _recover_source_triangles(
+                projected_positions[start:end][missing], source_triangles[start:end][missing],
+                source_barycentrics[start:end][missing], voxel_size, layout, query)
+            block[missing[found]] = recovered[found]
+            altered[missing[found]] = adjusted[found]
+            good[missing[found]] = True
+            report['triangle_recovered'] += int(found.sum().item())
         # Half a voxel covers quantization uncertainty around the original
         # surface. It cannot expand into an unbounded nearest-color search.
         for direction in (0.5, -0.5):

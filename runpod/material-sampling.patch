@@ -1,6 +1,12 @@
 --- a/o-voxel/o_voxel/postprocess.py
 +++ b/o-voxel/o_voxel/postprocess.py
-@@ -256,18 +256,28 @@
+@@ -7,5 +7,4 @@
+ import trimesh
+ import trimesh.visual
+-from flex_gemm.ops.grid_sample import grid_sample_3d
+ import nvdiffrast.torch as dr
+ import cumesh
+@@ -256,18 +255,28 @@
      valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
      
 -    # Trilinear sampling from the attribute volume (Color, Material props)
@@ -16,8 +22,8 @@
 +    sampled, supported, bake_report = bake_material_samples(
 +        attr_volume, coords, attr_layout, grid_size=grid_size,
 +        projected_positions=valid_pos, surface_positions=pos[mask],
-+        source_triangles=orig_tri_verts, aabb_min=aabb[0],
-+        voxel_size=voxel_size, grid_sample=grid_sample_3d,
++        source_triangles=orig_tri_verts, source_barycentrics=uvw, aabb_min=aabb[0],
++        voxel_size=voxel_size,
      )
 -    if use_tqdm:
 -        pbar.update(1)
@@ -29,7 +35,7 @@
 +    if not supported.all().item():
 +        raise RuntimeError(
 +            f"Material bake has {bake_report['unresolved']} unsupported visible texels "
-+            "after surface and half-voxel recovery; refusing to export missing material as black."
++            "after source-triangle and quantization recovery; refusing to export missing material as black."
 +        )
 +    attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1],
 +                        device=attr_volume.device, dtype=torch.float32)
@@ -42,7 +48,7 @@
 +
      # --- Texture Post-Processing & Material Construction ---
      if use_tqdm:
-@@ -294,4 +304,5 @@
+@@ -294,4 +303,5 @@
      # Create PBR material
      # Standard PBR packs Metallic and Roughness into Blue and Green channels
 +    pad_material_edges((base_color, metallic, roughness, alpha), mask)
