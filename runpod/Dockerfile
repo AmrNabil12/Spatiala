@@ -1,4 +1,5 @@
-FROM nvidia/cuda:12.8.1-devel-ubuntu22.04
+# syntax=docker/dockerfile:1
+FROM nvidia/cuda:12.8.1-devel-ubuntu22.04 AS native-deps
 
 ARG MAX_JOBS=4
 
@@ -95,22 +96,37 @@ RUN git clone --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/Flex
     pip install /tmp/FlexGEMM --no-build-isolation && \
     rm -rf /tmp/FlexGEMM
 
-# Build Spatiala's checked-in runtime outside the mounted model-cache volume.
-COPY trellis2 /opt/TRELLIS.2/trellis2
-COPY o-voxel /opt/TRELLIS.2/o-voxel
-COPY LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
-COPY runpod/material-sampling.patch /tmp/material-sampling.patch
-RUN git -C /opt/TRELLIS.2 apply /tmp/material-sampling.patch && \
-    cp -r /opt/TRELLIS.2/o-voxel /tmp/o-voxel && \
-    pip install /tmp/o-voxel --no-build-isolation && \
+# Compile o-voxel independently of TRELLIS Python and material-patch changes.
+# CuMesh/FlexGEMM and the other requirements are already installed above.
+COPY o-voxel /tmp/o-voxel
+RUN pip install plyfile && \
+    pip install /tmp/o-voxel --no-build-isolation --no-deps && \
     rm -rf /tmp/o-voxel
 
 # CPU-safe sanity check (avoid importing CUDA-initializing extensions at build time)
-RUN python -c "import fastapi, uvicorn, trimesh, cv2, PIL; from transformers import DINOv3ViTModel"
+RUN python -c "import fastapi, uvicorn, trimesh, cv2, PIL; from transformers import DINOv3ViTModel; from importlib.util import find_spec; from pathlib import Path; assert Path(find_spec('o_voxel').origin).parent == Path('/usr/local/lib/python3.10/dist-packages/o_voxel')"
+
+# Patch Python source in a small stage, without pulling the CUDA filesystem.
+FROM alpine:3.22 AS patched-source
+RUN apk add --no-cache git
+WORKDIR /source
+COPY --link trellis2 /source/trellis2
+COPY --link o-voxel/o_voxel /source/o-voxel/o_voxel
+COPY --link runpod/material-sampling.patch /tmp/material-sampling.patch
+RUN git -C /source apply /tmp/material-sampling.patch
+
+FROM native-deps AS runtime
+# The compiled _C extension remains in the installed package. Overlay only its
+# Python source, including the exact material patch used by the previous build.
+COPY --link --from=patched-source /source/trellis2 /opt/TRELLIS.2/trellis2
+COPY --link --from=patched-source /source/o-voxel/o_voxel/ /usr/local/lib/python3.10/dist-packages/o_voxel/
+COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 
 WORKDIR /app
-COPY runpod/server.py runpod/opaque_material.py runpod/download_weights.py runpod/start.sh /app/
-RUN sed -i 's/\r$//' /app/start.sh && chmod +x /app/start.sh
+COPY --link runpod/server.py runpod/opaque_material.py runpod/download_weights.py /app/
+# .gitattributes and the startup-script test guarantee LF line endings. Setting
+# the mode during COPY avoids a RUN that would materialize the large base image.
+COPY --link --chmod=755 runpod/start.sh /app/start.sh
 
 ENV PYTHONPATH=/opt/TRELLIS.2:/app \
     OPENCV_IO_ENABLE_OPENEXR=1 \

@@ -19,8 +19,9 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: spatiala-image-${{ github.ref }}
-  cancel-in-progress: true
+  group: spatiala-runpod-image
+  # Let the current build finish publishing its reusable cache before the next.
+  cancel-in-progress: false
 
 jobs:
   test:
@@ -54,7 +55,9 @@ jobs:
         id: image
         env:
           OWNER: ${{ github.repository_owner }}
-        run: echo "name=ghcr.io/${OWNER,,}/spatiala-trellis2" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "name=ghcr.io/${OWNER,,}/spatiala-trellis2" >> "$GITHUB_OUTPUT"
+          echo "legacy_cache=ghcr.io/${OWNER,,}/trellis2-runpod:buildcache" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -74,6 +77,8 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache
+          cache-from: |
+            type=registry,ref=${{ steps.image.outputs.name }}:buildcache
+            type=registry,ref=${{ steps.image.outputs.legacy_cache }}
           cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max
           build-args: MAX_JOBS=2
