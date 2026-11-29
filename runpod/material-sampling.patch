@@ -6,7 +6,21 @@
 -from flex_gemm.ops.grid_sample import grid_sample_3d
  import nvdiffrast.torch as dr
  import cumesh
-@@ -256,18 +255,28 @@
+@@ -108,4 +107,7 @@
+     # --- Initial Mesh Cleaning ---
+     # Fills holes as much as we can before processing
++    # Preserve the material-bearing source before cleanup creates cap faces.
++    material_vertices, material_faces = vertices, faces
++    material_bvh = cumesh.cuBVH(material_vertices, material_faces)
+     mesh.fill_holes(max_hole_perimeter=3e-2)
+     if verbose:
+@@ -252,22 +254,32 @@
+     # Map these positions back to the *original* high-res mesh to get accurate attributes
+     # This corrects geometric errors introduced by simplification/remeshing
+-    _, face_id, uvw = bvh.unsigned_distance(valid_pos, return_uvw=True)
+-    orig_tri_verts = vertices[faces[face_id.long()]] # (N_new, 3, 3)
++    _, face_id, uvw = material_bvh.unsigned_distance(valid_pos, return_uvw=True)
++    orig_tri_verts = material_vertices[material_faces[face_id.long()]] # (N_new, 3, 3)
      valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
      
 -    # Trilinear sampling from the attribute volume (Color, Material props)
@@ -48,7 +62,7 @@
 +
      # --- Texture Post-Processing & Material Construction ---
      if use_tqdm:
-@@ -294,4 +303,5 @@
+@@ -294,4 +306,5 @@
      # Create PBR material
      # Standard PBR packs Metallic and Roughness into Blue and Green channels
 +    pad_material_edges((base_color, metallic, roughness, alpha), mask)
@@ -56,7 +70,7 @@
          baseColorTexture=Image.fromarray(np.concatenate([base_color, alpha], axis=-1)),
 --- a/trellis2/pipelines/trellis2_image_to_3d.py
 +++ b/trellis2/pipelines/trellis2_image_to_3d.py
-@@ -470,4 +470,7 @@
+@@ -470,7 +470,10 @@
          meshes, subs = self.decode_shape_slat(shape_slat, resolution)
          tex_voxels = self.decode_tex_slat(tex_slat, subs)
 +        del subs
@@ -64,3 +78,7 @@
 +        torch.cuda.empty_cache()
          out_mesh = []
          for m, v in zip(meshes, tex_voxels):
+-            m.fill_holes()
++            # Export caps holes after retaining the material-bearing source mesh.
+             out_mesh.append(
+                 MeshWithVoxel(

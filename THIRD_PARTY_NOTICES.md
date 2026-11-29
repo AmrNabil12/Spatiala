@@ -11,4 +11,6 @@ Spatiala's serving/application code and material correction files are maintained
 
 The Docker image also installs external projects such as PyTorch, nvdiffrast, CuMesh, FlexGEMM, FlashAttention and utils3d. These dependencies retain their own licenses. Their source URLs and any pinned versions appear in `runpod/Dockerfile`. Pretrained model weights are downloaded separately and retain their model-specific terms.
 
+The corrected CuMesh build is pinned to `12289e1062f0603f2f0d0771b02e1395d247f26f`. `runpod/cumesh-correctness.patch` incorporates the missing-UDF-lookup and host/device-constructor corrections proposed by rwfsmith in [CuMesh PR #39](https://github.com/JeffreyXiang/CuMesh/pull/39) and [PR #41](https://github.com/JeffreyXiang/CuMesh/pull/41). CuMesh retains its upstream MIT license.
+
 This repository's public history starts with the Spatiala integration. Legacy repository history, downloaded weights, generated models, local environments, private reference images and credentials are not imported into it.

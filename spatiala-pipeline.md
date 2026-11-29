@@ -56,7 +56,9 @@ The seed defaults to **42**. It controls random sampling for comparison runs; it
 
 ## 4. Export geometry and materials
 
-The worker follows the upstream example's `mesh.simplify(16_777_216)` step and calls `o_voxel.postprocess.to_glb()` with the decoded geometry/material volume and requested texture/decimation settings. Remeshing defaults to enabled. Geometry processing, UV generation and projection remain upstream operations.
+The worker follows the upstream example's `mesh.simplify(16_777_216)` step and calls `o_voxel.postprocess.to_glb()` with the decoded geometry/material volume and requested texture/decimation settings. Remeshing defaults to enabled. Material projection retains the source mesh before hole filling, so synthetic cap faces cannot masquerade as decoded material-bearing surfaces. Early decoder hole filling is deferred to export; geometry cleanup/remeshing uses its separate hole-filled reference. UV generation remains upstream.
+
+The worker image pins and corrects CuMesh's missing-distance lookup and uninitialized hole-center reduction bugs through `runpod/cumesh-correctness.patch`. These are native correctness fixes before texture projection; they do not add material smoothing or change the model's settings.
 
 Spatiala's material bake is implemented in `runpod/material_baking.py`, connected through `runpod/material-sampling.patch`:
 

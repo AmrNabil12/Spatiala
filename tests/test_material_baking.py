@@ -1,3 +1,4 @@
+import ast
 import itertools
 import math
 import os
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -210,6 +212,8 @@ class MaterialBakingTests(unittest.TestCase):
         self.assertFalse(valid.any())
         self.assertEqual(report['unresolved'], 1)
         self.assertEqual(values.count_nonzero(), 0)
+        self.assertEqual(report['covered_texels'], 1)
+        self.assertEqual(report['unsupported_examples']['projected_grid'], [[6., 6., 6.]])
 
     def test_nonfinite_source_voxel_does_not_contaminate_valid_neighbor(self):
         values, valid, report = bake([[.8, .6, .4, .2, .7, 1], [float('nan'), 0, 0, 0, 0, 1]],
@@ -319,6 +323,8 @@ class ExportPatchTests(unittest.TestCase):
         if result.returncode:
             raise RuntimeError(result.stderr)
         exporter = (source / 'o-voxel/o_voxel/postprocess.py').read_text(encoding='utf-8')
+        cls.exporter = exporter
+        cls.pipeline_source = (source / 'trellis2/pipelines/trellis2_image_to_3d.py').read_text(encoding='utf-8')
         block = exporter[exporter.index('    # Sample straight PBR'):exporter.index('    # --- Texture Post-Processing')]
         definition = ('def execute(attr_volume, coords, attr_layout, grid_size, valid_pos, pos, mask, '
                       'orig_tri_verts, uvw, aabb, voxel_size, texture_size, verbose=False, use_tqdm=False):\n'
@@ -361,3 +367,76 @@ class ExportPatchTests(unittest.TestCase):
         torch.testing.assert_close(baked[0, 0, :3], torch.tensor([1/3, 1/3, 1/3]))
         self.assertEqual(report['triangle_recovered'], 1)
         self.assertEqual(report['unresolved'], 0)
+
+    def test_material_projection_uses_the_source_before_cap_faces_are_created(self):
+        vertices = torch.tensor([[0., 0, 0], [1., 0, 0], [0., 1, 0]])
+        faces = torch.tensor([[0, 1, 2]])
+        capped_vertices = torch.cat((vertices, vertices + torch.tensor([2., 0, 0])))
+        capped_faces = torch.cat((faces, faces + 3))
+
+        class Mesh:
+            def init(self, *args):
+                pass
+
+            def fill_holes(self, **kwargs):
+                self.num_vertices, self.num_faces = 6, 2
+
+            def read(self):
+                return capped_vertices, capped_faces
+
+        class BVH:
+            def __init__(self, source_vertices, source_faces):
+                self.vertices, self.faces = source_vertices, source_faces
+
+            def unsigned_distance(self, points, **kwargs):
+                # For this fixture, the cap center projects to B=(1,0,0) on
+                # the source. A BVH containing the synthetic cap chooses it.
+                face = 0 if len(self.faces) == 1 else 1
+                weights = [0., 1., 0.] if face == 0 else [1/3] * 3
+                return None, torch.tensor([face]), torch.tensor([weights])
+
+        start = self.exporter.index('    # Initialize CUDA mesh handler')
+        end = self.exporter.index('    if use_tqdm:\n        pbar.set_description("Cleaning mesh")')
+        definition = ('def prepare(vertices, faces, cumesh, verbose=False, use_tqdm=False):\n'
+                      + self.exporter[start:end]
+                      + '    return material_vertices, material_faces, material_bvh, vertices, faces, bvh\n')
+        namespace = {'torch': torch}
+        exec(compile(definition, 'prepare-reference', 'exec'), namespace)
+        source_vertices, source_faces, source_bvh, output_vertices, output_faces, geometry_bvh = namespace['prepare'](
+            vertices, faces, SimpleNamespace(CuMesh=Mesh, cuBVH=BVH))
+        self.assertEqual(len(source_bvh.faces), 1)
+        self.assertEqual(len(geometry_bvh.faces), 2)
+        self.assertIs(source_vertices, vertices)
+        self.assertIs(source_faces, faces)
+        start = self.exporter.index('    # Map these positions back')
+        end = self.exporter.index('    # Sample straight PBR')
+        definition = ('def project(valid_pos, material_bvh, material_vertices, material_faces, bvh, vertices, faces):\n'
+                      + self.exporter[start:end] + '    return valid_pos\n')
+        exec(compile(definition, 'project-material', 'exec'), namespace)
+        projected = namespace['project'](torch.tensor([[7/3, 1/3, 0.]]), source_bvh, source_vertices,
+                                        source_faces, geometry_bvh, output_vertices, output_faces)
+        torch.testing.assert_close(projected, torch.tensor([[1., 0., 0.]]))
+
+    def test_decoder_retains_uncapped_material_source_until_export(self):
+        tree = ast.parse(self.pipeline_source)
+        pipeline = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                        and node.name == 'Trellis2ImageTo3DPipeline')
+        decoder = next(node for node in pipeline.body if isinstance(node, ast.FunctionDef) and node.name == 'decode_latent')
+
+        class Output:
+            def __init__(self, vertices, faces, **kwargs):
+                self.vertices, self.faces = vertices, faces
+                self.__dict__.update(kwargs)
+
+        mesh = SimpleNamespace(vertices=torch.zeros(3, 3), faces=torch.tensor([[0, 1, 2]]))
+        mesh.fill_holes = lambda: self.fail('Hole filling must wait until the material reference is retained.')
+        voxel = SimpleNamespace(coords=torch.zeros(1, 4, dtype=torch.int32), feats=torch.ones(1, 6),
+                                shape=torch.Size([1, 6]), spatial_shape=torch.Size([1, 1, 1]))
+        engine = SimpleNamespace(decode_shape_slat=lambda *args: ([mesh], []),
+                                 decode_tex_slat=lambda *args: [voxel], pbr_attr_layout=LAYOUT)
+        namespace = dict(torch=torch, SparseTensor=object, List=list, MeshWithVoxel=Output)
+        exec(compile(ast.Module(body=[decoder], type_ignores=[]), 'patched-decoder', 'exec'), namespace)
+        output = namespace['decode_latent'](engine, None, None, 1536)
+        self.assertIs(output[0].vertices, mesh.vertices)
+        self.assertIs(output[0].faces, mesh.faces)
+        self.assertIs(output[0].attrs, voxel.feats)

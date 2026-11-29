@@ -156,6 +156,7 @@ def bake_material_samples(
                   clamped_voxels=int((finite & ((source < 0) | (source > 1)).any(dim=1)).sum().item()),
                   source_channel_min=bounds.amin(dim=0).tolist(), source_channel_max=bounds.amax(dim=0).tolist(),
                   out_of_bounds_voxels=sampler.out_of_bounds,
+                  covered_texels=len(values),
                   primary_missing=0, surface_recovered=0, normal_recovered=0, triangle_recovered=0)
     del clean, source, bounds
     epsilon = 1e-6
@@ -224,6 +225,15 @@ def bake_material_samples(
     report['opacity_reweighted'] = int(changed.sum().item())
     report['zero_alpha_samples'] = int((valid & (values[:, alpha].flatten() <= epsilon)).sum().item())
     report['unresolved'] = int((~valid).sum().item())
+    if report['unresolved']:
+        # Keep concrete geometric evidence in the log if a future failure has
+        # a different cause. This does not change any material or validity.
+        examples = (~valid).nonzero().flatten()[:4]
+        report['unsupported_examples'] = dict(
+            projected_grid=((projected_positions[examples] - aabb_min) / voxel_size).tolist(),
+            surface_grid=((surface_positions[examples] - aabb_min) / voxel_size).tolist(),
+            source_triangle_grid=((source_triangles[examples] - aabb_min) / voxel_size).tolist(),
+            barycentric=source_barycentrics[examples].tolist())
     return values, valid, report
 
 
