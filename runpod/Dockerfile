@@ -106,38 +106,14 @@ RUN pip install plyfile && \
 # CPU-safe sanity check (avoid importing CUDA-initializing extensions at build time)
 RUN python -c "import fastapi, uvicorn, trimesh, cv2, PIL; from transformers import DINOv3ViTModel; from importlib.util import find_spec; from pathlib import Path; assert Path(find_spec('o_voxel').origin).parent == Path('/usr/local/lib/python3.10/dist-packages/o_voxel')"
 
-# Correct CuMesh separately so its patch does not invalidate the already built
-# FlexGEMM, FlashAttention, renderer, and o-voxel native dependency caches.
-FROM native-deps AS corrected-native-deps
-ARG CUMESH_REVISION=12289e1062f0603f2f0d0771b02e1395d247f26f
-COPY --link runpod/cumesh-correctness.patch runpod/check_cumesh_native.py /tmp/native-corrections/
-RUN git clone https://github.com/JeffreyXiang/CuMesh.git /tmp/CuMesh && \
-    git -C /tmp/CuMesh checkout --detach "${CUMESH_REVISION}" && \
-    git -C /tmp/CuMesh submodule update --init --recursive && \
-    git -C /tmp/CuMesh apply --check /tmp/native-corrections/cumesh-correctness.patch && \
-    git -C /tmp/CuMesh apply /tmp/native-corrections/cumesh-correctness.patch && \
-    python /tmp/native-corrections/check_cumesh_native.py --source /tmp/CuMesh --host-only && \
-    pip install /tmp/CuMesh --force-reinstall --no-deps --no-build-isolation && \
-    rm -rf /tmp/CuMesh /tmp/native-corrections
-
-# Patch Python source in a small stage, without pulling the CUDA filesystem.
-FROM alpine:3.22 AS patched-source
-RUN apk add --no-cache git
-WORKDIR /source
-COPY --link trellis2 /source/trellis2
-COPY --link o-voxel/o_voxel /source/o-voxel/o_voxel
-COPY --link runpod/material-sampling.patch /tmp/material-sampling.patch
-RUN git -C /source apply /tmp/material-sampling.patch
-
-FROM corrected-native-deps AS runtime
-# The compiled _C extension remains in the installed package. Overlay only its
-# Python source, including the material-baking patch maintained in this repo.
-COPY --link --from=patched-source /source/trellis2 /opt/TRELLIS.2/trellis2
-COPY --link --from=patched-source /source/o-voxel/o_voxel/ /usr/local/lib/python3.10/dist-packages/o_voxel/
+# Use the unmodified upstream runtime over the cached CUDA dependencies.
+FROM native-deps AS runtime
+COPY --link trellis2 /opt/TRELLIS.2/trellis2
+COPY --link o-voxel/o_voxel/ /usr/local/lib/python3.10/dist-packages/o_voxel/
 COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 
 WORKDIR /app
-COPY --link runpod/server.py runpod/material_baking.py runpod/material_source.py runpod/download_weights.py runpod/deployment_revision.py /app/
+COPY --link runpod/server.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
 COPY --link --chmod=755 runpod/start.sh /app/start.sh

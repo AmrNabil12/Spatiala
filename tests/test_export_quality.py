@@ -1,4 +1,3 @@
-import inspect
 import os
 import sys
 import tempfile
@@ -56,10 +55,8 @@ class ExportQualityTests(unittest.TestCase):
     def test_default_worker_runs_upstream_generation_and_export(self):
         from runpod.server import GenerationParams, Trellis2Engine
 
-        mesh = SimpleNamespace(faces=[(0, 1, 2)], vertices=[], coords=[], attrs=[], vertex_voxel_coords=[],
+        mesh = SimpleNamespace(faces=[(0, 1, 2)], vertices=[], coords=[], attrs=[],
                                layout={}, voxel_size=1 / 1536, simplify=Mock())
-        decoded_source = (mesh.vertices, mesh.faces, mesh.vertex_voxel_coords)
-        mesh.decoded_material_source = decoded_source
         def simplify(target):
             mesh.vertices = ["moved vertex"]
             mesh.faces = [(2, 1, 0)]
@@ -70,26 +67,27 @@ class ExportQualityTests(unittest.TestCase):
         engine._pipeline = Mock()
         engine._pipeline.models = {}
         engine._pipeline.run.return_value = [mesh]
-        engine._pipeline.run.__signature__ = inspect.signature(
-            lambda image, *, seed, preprocess_image, pipeline_type, max_num_tokens: None
-        )
         engine._o_voxel = SimpleNamespace(postprocess=SimpleNamespace(to_glb=Mock()))
         exporter = engine._o_voxel.postprocess.to_glb
         exporter.return_value.export.side_effect = lambda path, **kw: Path(path).write_bytes(b"glb")
         stages = []
         with patch.dict(os.environ, {"TRELLIS2_TEXTURE_STEPS": "25", "TRELLIS2_MAX_NUM_TOKENS": "81920"}), tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mesh.glb"
-            engine.generate_glb(None, GenerationParams(pipeline_type="1536_cascade"),
+            engine.generate_glb(None, GenerationParams(pipeline_type="1536_cascade", decimation_target=2_000_000,
+                                                       texture_size=4096),
                                 path, on_stage=stages.append)
             self.assertEqual(path.read_bytes(), b"glb")
         engine._pipeline.run.assert_called_once_with(
-            None, seed=42, preprocess_image=True, pipeline_type="1536_cascade", max_num_tokens=81920
+            None, seed=42, preprocess_image=True, pipeline_type="1536_cascade"
         )
         engine._pipeline.decode_shape_slat.assert_not_called()
         mesh.simplify.assert_called_once_with(16_777_216)
-        self.assertIs(exporter.call_args.kwargs["faces"], mesh.faces)
-        for actual, expected in zip(exporter.call_args.kwargs["material_source"],
-                                    decoded_source):
-            self.assertIs(actual, expected)
+        exporter.assert_called_once_with(
+            vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
+            coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
+            aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+            decimation_target=2_000_000, texture_size=4096,
+            remesh=True, remesh_band=1.0, remesh_project=0.0, verbose=True,
+        )
         self.assertEqual(stages, ["diffusion_inference", "simplifying_mesh",
                                   "baking_textures", "exporting_glb"])

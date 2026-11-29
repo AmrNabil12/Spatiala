@@ -52,7 +52,7 @@ See [worker setup](runpod/README.md) for environment variables and API routes.
 | `pipeline/` | Image enhancement, endpoint routing, downloads, Unity staging |
 | `trellis2/` | Microsoft's model, sampler, decoder and representation runtime |
 | `o-voxel/` | Upstream sparse voxel/export code and required Eigen headers |
-| `runpod/` | Worker API, Docker image, material sampling fixes, startup |
+| `runpod/` | Worker API, Docker image, startup and deployment |
 | `hand_gesture_bridge.py` | MediaPipe webcam tracking and UDP view controls |
 | `trellis2_mcp.py` | Optional MCP tools for remote generation and health |
 | `tests/` | CPU tests with simulated provider and inference responses |
@@ -65,9 +65,8 @@ See [worker setup](runpod/README.md) for environment variables and API routes.
 ```powershell
 python -m pip install -r requirements-test.txt
 python -m unittest discover -s tests -q
-git apply --check runpod/material-sampling.patch
 ```
 
-For a CPU-only Linux test environment, install `torch==2.7.1` from `https://download.pytorch.org/whl/cpu` before installing `requirements-test.txt`, as CI does. The suite tests safe LayerNorm batching (including the observed 69.7-million-row decoder shape through metadata), the reusable sparse material sampler against an independent eight-neighbor reference, decoded-surface voxel correspondence, and the patched exporter's validity gate. CUDA tests check normalization equality and dtype preservation when a local GPU is available. Full TRELLIS/renderer integration, real image quality and production GPU memory usage must still be checked on RunPod. The tests make no paid API calls. The upstream cascade can reduce internal resolution when its token budget is exceeded; a pipeline name alone does not guarantee decoded resolution.
+For a CPU-only Linux test environment, install `torch==2.7.1` from `https://download.pytorch.org/whl/cpu` before installing `requirements-test.txt`, as CI does. Tests cover serving, routing, image preparation and the exact upstream generation/export interface. A fingerprint check verifies all 109 retained runtime files against Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. The image applies no custom processing patches. Full generation, image quality and GPU memory usage are tested on RunPod; the automated suite makes no paid API calls.
 
 See [third-party notices](THIRD_PARTY_NOTICES.md) for exact imported revisions and licensing. TRELLIS.2 uses the included Microsoft MIT license. Model weights and external dependencies retain their own terms.

@@ -1,4 +1,4 @@
-"""FastAPI worker for upstream TRELLIS.2 inference and material-corrected GLB export."""
+"""FastAPI worker serving the unmodified Microsoft TRELLIS.2 pipeline and exporter."""
 from __future__ import annotations
 
 import gc
@@ -17,7 +17,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
@@ -39,8 +39,6 @@ PipelineType = Literal["512", "1024", "1024_cascade", "1536_cascade"]
 DEFAULT_MODEL_ID = "microsoft/TRELLIS.2-4B"
 MAX_RETAINED_JOBS = int(os.environ.get("MAX_RETAINED_JOBS", "20"))
 MIN_96GB_USABLE_GIB = 89.0
-MAX_INPUT_DIMENSION = max(256, int(os.environ.get("TRELLIS2_MAX_INPUT_DIM", "1536")))
-DEFAULT_MAX_NUM_TOKENS = max(16_384, int(os.environ.get("TRELLIS2_MAX_NUM_TOKENS", "81920")))
 
 class GenerationParams(BaseModel):
     """Validated parameters for TRELLIS.2 generation and GLB post-processing."""
@@ -218,44 +216,36 @@ class Trellis2Engine:
             if on_stage is not None:
                 on_stage(stage)
 
-        mesh = glb = material_source = None
+        mesh = glb = None
         temporary = out_path.with_name(f".export-{uuid.uuid4().hex}.glb")
-        context = self._torch.inference_mode() if self._torch is not None else nullcontext()
         try:
-            with context:
-                emit("diffusion_inference")
-                log.info("Upstream inference pipeline=%s seed=%d max_tokens=%d", pipeline_type, params.seed, DEFAULT_MAX_NUM_TOKENS)
-                mesh = self._pipeline.run(
-                    image, seed=params.seed, preprocess_image=params.preprocess_image,
-                    pipeline_type=pipeline_type, max_num_tokens=DEFAULT_MAX_NUM_TOKENS,
-                )[0]
-                log.info("Decoded resolution %d, vertices=%d faces=%d material_voxels=%d",
-                         round(1 / mesh.voxel_size), len(mesh.vertices), len(mesh.faces), len(mesh.coords))
-                # Geometry has completed Microsoft's decoder cleanup. Materials
-                # retain the uncapped source recorded before that cleanup.
-                material_source = mesh.decoded_material_source
-                emit("simplifying_mesh")
-                # Microsoft example.py applies this face limit before GLB export.
-                mesh.simplify(16_777_216)
-                log.info("Geometry face limit: vertices=%d faces=%d; material reference faces=%d",
-                         len(mesh.vertices), len(mesh.faces), len(material_source[1]))
-                emit("baking_textures")
-                glb = self._o_voxel.postprocess.to_glb(
-                    vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
-                    coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
-                    aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
-                    decimation_target=params.decimation_target, texture_size=params.texture_size,
-                    remesh=params.remesh, remesh_band=params.remesh_band,
-                    remesh_project=params.remesh_project, verbose=True,
-                    material_source=material_source,
-                )
-                emit("exporting_glb")
-                glb.export(str(temporary), extension_webp=params.extension_webp)
-                _atomic_replace(temporary, out_path)
-                return out_path
+            emit("diffusion_inference")
+            log.info("Vanilla upstream inference pipeline=%s seed=%d", pipeline_type, params.seed)
+            mesh = self._pipeline.run(
+                image, seed=params.seed, preprocess_image=params.preprocess_image,
+                pipeline_type=pipeline_type,
+            )[0]
+            log.info("Decoded resolution %d, vertices=%d faces=%d material_voxels=%d",
+                     round(1 / mesh.voxel_size), len(mesh.vertices), len(mesh.faces), len(mesh.coords))
+            emit("simplifying_mesh")
+            # Microsoft example.py applies this face limit before GLB export.
+            mesh.simplify(16_777_216)
+            emit("baking_textures")
+            glb = self._o_voxel.postprocess.to_glb(
+                vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
+                coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
+                aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                decimation_target=params.decimation_target, texture_size=params.texture_size,
+                remesh=params.remesh, remesh_band=params.remesh_band,
+                remesh_project=params.remesh_project, verbose=True,
+            )
+            emit("exporting_glb")
+            glb.export(str(temporary), extension_webp=params.extension_webp)
+            _atomic_replace(temporary, out_path)
+            return out_path
         finally:
             temporary.unlink(missing_ok=True)
-            del mesh, glb, material_source
+            del mesh, glb
             self._release_vram()
 
     def generate_glb(
@@ -621,8 +611,6 @@ def _decode_uploaded_image(raw: bytes) -> Image.Image:
             img.load()
             has_alpha = img.mode in ("RGBA", "LA") or ("transparency" in img.info)
             converted = img.convert("RGBA" if has_alpha else "RGB")
-            if max(converted.size) > MAX_INPUT_DIMENSION:
-                converted.thumbnail((MAX_INPUT_DIMENSION, MAX_INPUT_DIMENSION), Image.Resampling.LANCZOS)
             return converted
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise HTTPException(

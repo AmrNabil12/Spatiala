@@ -318,15 +318,16 @@ class TestRunPodServer(unittest.TestCase):
             self.assertEqual(client_b.get("/jobs/..%2F..%2Fetc/glb").status_code, 404)
 
 
-    def test_decode_uploaded_image_downscales_oversized_images(self) -> None:
-        from runpod.server import MAX_INPUT_DIMENSION, _decode_uploaded_image
+    def test_decode_uploaded_image_preserves_size_for_upstream_preprocessing(self) -> None:
+        from runpod.server import _decode_uploaded_image
 
         buf = io.BytesIO()
-        Image.new("RGB", (MAX_INPUT_DIMENSION * 2, MAX_INPUT_DIMENSION), (50, 100, 150)).save(
+        Image.new("RGB", (3072, 1536), (50, 100, 150)).save(
             buf, format="PNG"
         )
         decoded = _decode_uploaded_image(buf.getvalue())
-        self.assertEqual(decoded.size, (MAX_INPUT_DIMENSION, MAX_INPUT_DIMENSION // 2))
+        self.assertEqual(decoded.size, (3072, 1536))
+        self.assertEqual(decoded.getpixel((3000, 1500)), (50, 100, 150))
 
 
 class TestLocalClientAndIntegration(unittest.TestCase):

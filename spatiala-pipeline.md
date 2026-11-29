@@ -44,29 +44,17 @@ The client submits an image and parameters to `POST /jobs`, retries transient st
 
 ## 3. Generate with the upstream runtime
 
-`runpod/server.py` loads `microsoft/TRELLIS.2-4B` through `Trellis2ImageTo3DPipeline.from_pretrained()` and retains its configured residency behavior. It calls upstream `pipeline.run()` with the selected seed, pipeline, image-preprocessing choice and token budget.
+`runpod/server.py` loads `microsoft/TRELLIS.2-4B` through `Trellis2ImageTo3DPipeline.from_pretrained()` and retains its configured residency behavior. Upload decoding preserves image dimensions. It calls upstream `pipeline.run()` with the selected seed, pipeline and image-preprocessing choice, using the upstream default token budget.
 
 The upstream runtime performs image conditioning and background removal, sparse-structure sampling, shape sampling, texture sampling, geometry decoding and material decoding. Cascade pipelines use a low-resolution shape stage before the higher-resolution stages. There is one serving path; no character-specific masks, forced precision changes or alternate low-memory exporter is selected.
 
-Large decoder LayerNorm inputs use safe row batches through `trellis2/modules/norm.py`. This avoids 32-bit CUDA indexing overflow in the pinned PyTorch version when feature tensors exceed four billion elements. The same per-row normalization, precision and complete voxel count are retained; smaller inputs keep the original call. This fixes computation before export rather than smoothing corrupted material afterwards.
-
-`TRELLIS2_MAX_NUM_TOKENS` defaults to **81920**. Upstream logic can select a smaller internal geometry resolution if an image exceeds that budget. The worker logs the decoded resolution. Raising this budget increases memory demand and should be evaluated on the target GPU. A 96 GB device provides headroom but does not make every input fit at arbitrary settings.
-
-The seed defaults to **42**. It controls random sampling for comparison runs; it is not a quality setting. Hold the input, seed, model revision and export settings fixed when comparing changes. Bitwise equality is not promised across GPU architectures or dependency versions.
+The runtime source matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. There are no custom decoder, normalization, material-baking or native CuMesh processing patches. The upstream token-budget default is `49152`; cascade logic can reduce internal geometry resolution when the budget is exceeded. The worker logs the decoded resolution.
 
 ## 4. Export geometry and materials
 
-The decoder runs Microsoft's `fill_holes()` before the worker follows the upstream example's `mesh.simplify(16_777_216)` step and calls `o_voxel.postprocess.to_glb()` with the decoded geometry/material volume and requested texture/decimation settings. Remeshing defaults to enabled. Material projection retains the decoded surface and its per-vertex voxel identities before both the face-limit simplification and hole filling. Its separate BVH therefore references the original decoded faces; this costs additional memory and BVH build time on the 96 GB worker. Decoder scratch caches and unused allocator blocks are released before native cleanup. Geometry cleanup/remeshing uses its separate hole-filled reference. UV generation remains upstream.
+Microsoft's decoder performs its original hole filling. The worker follows the upstream example's `mesh.simplify(16_777_216)` step, then calls the unmodified `o_voxel.postprocess.to_glb()` with the requested texture size, decimation target and remesh settings. Remeshing defaults to enabled, matching Microsoft's example.
 
-The worker image pins and corrects CuMesh's missing-distance lookup and uninitialized hole-center reduction bugs through `runpod/cumesh-correctness.patch`. These are native correctness fixes before texture projection; they do not add material smoothing or change the model's settings.
-
-Spatiala's material bake is implemented in `runpod/material_baking.py`, connected through `runpod/material-sampling.patch`:
-
-1. Raw PBR values, opacity-weighted RGB and explicit source occupancy are sampled together. This distinguishes missing data from valid black or transparent samples. Source values must be finite and are constrained to the physical [0, 1] range.
-2. Color interpolation accounts for opacity before converting back to straight RGB, preventing transparent black neighbors from darkening visible colors. Fully opaque fields retain upstream interpolation within floating-point tolerance. Alpha is not replaced by an opaque-surface heuristic.
-3. A reusable 64-bit sparse index performs normalized eight-corner lookups. If a projected point has no regular-grid support, the baker gathers the three voxels originally associated with its decoded face and interpolates their complete PBR material with the source-face barycentrics. This retains a material definition on deformed surfaces without surface/normal probes or landmark searches. Invalid decoder data and missing original voxel identities fail explicitly. UV background inpainting and edge padding remain separate from visible-surface validity. [The investigation](runpod/material-bake-investigation.md) records the observed failure and the corrected correspondence.
-
-The patch also releases decoder intermediates before CuMesh connectivity allocation. It is applied during Docker build and checked in CI. Diagnostics distinguish source-field issues, recovery and color reweighting. Generated opaque black markings can remain, and the upstream `OPAQUE` export mode remains in use. Synthetic tests do not establish perfect image quality for every input; actual output comparisons are required.
+The exporter handles geometry cleanup, remeshing, simplification, UV unwrapping, projection, FlexGEMM material sampling, channel clipping, UV inpainting and GLB material construction. No separate material reference, black-texel recovery, opacity reweighting or additional texture processing is applied.
 
 GLB export uses a temporary file and atomic replacement. Completed results are downloaded into timestamped folders under `output/`, alongside the submitted input. Models and caches are excluded from Git.
 
