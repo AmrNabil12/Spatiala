@@ -218,7 +218,7 @@ class Trellis2Engine:
             if on_stage is not None:
                 on_stage(stage)
 
-        mesh = glb = None
+        mesh = glb = material_source = None
         temporary = out_path.with_name(f".export-{uuid.uuid4().hex}.glb")
         context = self._torch.inference_mode() if self._torch is not None else nullcontext()
         try:
@@ -229,10 +229,16 @@ class Trellis2Engine:
                     image, seed=params.seed, preprocess_image=params.preprocess_image,
                     pipeline_type=pipeline_type, max_num_tokens=DEFAULT_MAX_NUM_TOKENS,
                 )[0]
-                log.info("Decoded resolution %d, faces=%d", round(1 / mesh.voxel_size), len(mesh.faces))
+                log.info("Decoded resolution %d, vertices=%d faces=%d material_voxels=%d",
+                         round(1 / mesh.voxel_size), len(mesh.vertices), len(mesh.faces), len(mesh.coords))
+                # Retain the decoded surface AND its voxel correspondence. CuMesh
+                # simplification replaces/moves vertices, but not the material grid.
+                material_source = (mesh.vertices, mesh.faces, mesh.vertex_voxel_coords)
                 emit("simplifying_mesh")
                 # Microsoft example.py applies this face limit before GLB export.
                 mesh.simplify(16_777_216)
+                log.info("Geometry face limit: vertices=%d faces=%d; material reference faces=%d",
+                         len(mesh.vertices), len(mesh.faces), len(material_source[1]))
                 emit("baking_textures")
                 glb = self._o_voxel.postprocess.to_glb(
                     vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
@@ -241,6 +247,7 @@ class Trellis2Engine:
                     decimation_target=params.decimation_target, texture_size=params.texture_size,
                     remesh=params.remesh, remesh_band=params.remesh_band,
                     remesh_project=params.remesh_project, verbose=True,
+                    material_source=material_source,
                 )
                 emit("exporting_glb")
                 glb.export(str(temporary), extension_webp=params.extension_webp)
@@ -248,7 +255,7 @@ class Trellis2Engine:
                 return out_path
         finally:
             temporary.unlink(missing_ok=True)
-            del mesh, glb
+            del mesh, glb, material_source
             self._release_vram()
 
     def generate_glb(

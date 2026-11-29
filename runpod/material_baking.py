@@ -25,154 +25,81 @@ class SparseMaterialGrid:
         self.offsets = torch.tensor([[i & 1, (i >> 1) & 1, (i >> 2) & 1] for i in range(8)],
                                     device=coords.device)
 
+    def lookup(self, coords):
+        """Gather exact voxel identities, including reordered decoder rows."""
+        inside = ((coords >= 0) & (coords < self.dimensions)).all(dim=-1)
+        keys = (coords[..., 0].long() * self.dimensions[1] + coords[..., 1]) * self.dimensions[2] + coords[..., 2]
+        slots = torch.searchsorted(self.keys, keys.contiguous())
+        candidate = slots.clamp_max(len(self.keys) - 1)
+        present = inside & (slots < len(self.keys)) & (self.keys[candidate] == keys)
+        values = self.features[self.rows[candidate]]
+        return torch.where(present[..., None], values, 0), present
+
     def sample(self, points, chunk_size):
         result = self.features.new_empty((len(points), self.features.shape[1]))
         for start in range(0, len(points), chunk_size):
             query = points[start:start + chunk_size]
             base = torch.floor(query - .5).long()
             neighbors = base[:, None, :] + self.offsets
-            inside = ((neighbors >= 0) & (neighbors < self.dimensions)).all(dim=2)
-            keys = (neighbors[..., 0] * self.dimensions[1] + neighbors[..., 1]) * self.dimensions[2] + neighbors[..., 2]
-            slots = torch.searchsorted(self.keys, keys.contiguous())
-            candidate = slots.clamp_max(len(self.keys) - 1)
-            present = inside & (slots < len(self.keys)) & (self.keys[candidate] == keys)
+            values, present = self.lookup(neighbors)
             fraction = query - (base.float() + .5)
             weights = torch.where(self.offsets.bool()[None], fraction[:, None], 1 - fraction[:, None]).prod(dim=2)
             weights = torch.where(present, weights, 0)
             weights /= weights.sum(dim=1, keepdim=True).clamp_min(1e-12)
-            values = self.features[self.rows[candidate]]
             result[start:start + len(query)] = (values * weights[..., None]).sum(dim=1)
         return result
-
-
-# Supported subtriangles cover a hole using only points on its source face.
-_ANCHORS = np.array([[1, 0, 0], [0, 1, 0], [0, 0, 1],
-                     [.5, .5, 0], [0, .5, .5], [.5, 0, .5], [1/3, 1/3, 1/3]])
-_SUBTRIANGLES = []
-for _a in range(7):
-    for _b in range(_a + 1, 7):
-        for _c in range(_b + 1, 7):
-            _matrix = _ANCHORS[[_a, _b, _c]].T
-            _area = abs(np.linalg.det(_matrix))
-            if _area > 1e-12:
-                _SUBTRIANGLES.append((round(_area, 12), (_a, _b, _c), np.linalg.inv(_matrix)))
-_SUBTRIANGLES.sort(key=lambda item: (item[0], item[1]))
-
-
-def _recover_source_triangles(points, triangles, barycentric, voxel_size, layout, query):
-    """Interpolate supported face landmarks; never extrapolate past that face."""
-    work, positions = triangles.double(), points.double()
-    edge1, edge2 = work[:, 1] - work[:, 0], work[:, 2] - work[:, 0]
-    # Reuse BVH barycentrics. Re-solving them from rounded 3D positions is
-    # ill-conditioned on the very thin triangles common around fine edges.
-    barycentric = barycentric.double()
-    cross = torch.linalg.cross(edge1, edge2, dim=1)
-    area_squared = cross.square().sum(1)
-    stable = torch.isfinite(work).all(dim=(1, 2)) & torch.isfinite(positions).all(dim=1)
-    stable &= (area_squared > 0) & torch.isfinite(barycentric).all(1)
-    stable &= (barycentric.sum(1) - 1).abs() <= 1e-4
-    stable &= (barycentric >= -1e-4).all(1) & (barycentric <= 1 + 1e-4).all(1)
-    projected = (work * barycentric[..., None]).sum(1)
-    stable &= (projected - positions).norm(dim=1) <= voxel_size.min() * .01
-    barycentric = barycentric.clamp(0, 1)
-    barycentric /= barycentric.sum(1, keepdim=True).clamp_min(1e-12)
-    anchors = torch.tensor(_ANCHORS, device=points.device, dtype=points.dtype)
-    locations = torch.einsum('kv,nvd->nkd', anchors, triangles)
-    samples, supported, adjusted = query(locations.flatten(0, 1))
-    samples = samples.reshape(len(points), 7, -1)
-    supported, adjusted = supported.reshape(-1, 7), adjusted.reshape(-1, 7)
-    result = samples.new_zeros((len(points), samples.shape[2]))
-    good, altered = stable & False, stable & False
-    normal = (cross / area_squared.sqrt().clamp_min(torch.finfo(torch.float64).tiny)[:, None]).float()
-    for recovery_pass in range(2):
-        if recovery_pass:
-            # Exact on-face anchors take priority. Offset only the unresolved
-            # faces, to account for source-voxel quantization at their boundary.
-            for sign in (.5, -.5):
-                face, landmark = ((~supported) & stable[:, None] & ~good[:, None]).nonzero(as_tuple=True)
-                if not len(face):
-                    break
-                recovered, found, reweighted = query(locations[face, landmark] + sign * voxel_size.min() * normal[face])
-                samples[face[found], landmark[found]] = recovered[found]
-                adjusted[face[found], landmark[found]] = reweighted[found]
-                supported[face[found], landmark[found]] = True
-        for _, indices, inverse in _SUBTRIANGLES:
-            rows = (stable & ~good & supported[:, indices].all(1)).nonzero().flatten()
-            if not len(rows):
-                continue
-            transform = torch.tensor(inverse, device=points.device, dtype=torch.float64)
-            weights = barycentric[rows] @ transform.T
-            enclosed = (weights >= -1e-4).all(1) & (weights <= 1 + 1e-4).all(1)
-            rows, weights = rows[enclosed], weights[enclosed].clamp(0, 1)
-            if not len(rows):
-                continue
-            weights = (weights / weights.sum(1, keepdim=True)).float()
-            values = samples[rows][:, indices]
-            interpolated = (values * weights[..., None]).sum(1)
-            straight_color = interpolated[:, layout['base_color']].clone()
-            mass = weights[..., None] * values[:, :, layout['alpha']]
-            color = (values[:, :, layout['base_color']] * mass).sum(1) / mass.sum(1).clamp_min(1e-6)
-            interpolated[:, layout['base_color']] = torch.where(mass.sum(1) > 1e-6, color, interpolated[:, layout['base_color']])
-            result[rows], good[rows] = interpolated.clamp(0, 1), True
-            altered[rows] = adjusted[rows][:, indices].any(1) | (
-                (interpolated[:, layout['base_color']] - straight_color).abs().amax(1) > 1 / 255)
-    return result, good, altered
 
 
 @torch.inference_mode()
 def bake_material_samples(
     attributes, coords, layout, *, grid_size, projected_positions,
-    surface_positions, source_triangles, source_barycentrics, aabb_min, voxel_size,
+    source_voxel_coords, source_barycentrics, aabb_min, voxel_size,
     chunk_size=524288,
 ):
     """Use packed occupancy and premultiplied color with a reusable sparse grid.
 
     Return straight RGB for glTF, the sampled alpha/PBR channels, an explicit
-    validity mask, and diagnostic counts. Recovery only touches unsupported
-    queries, never samples selected by their brightness or opacity.
+    validity mask, and diagnostic counts. Original decoded face/voxel identities
+    provide material where a deformed surface has no regular-grid support.
     """
     if chunk_size <= 0:
         raise ValueError("Material bake chunk_size must be positive.")
     if not len(attributes) or attributes.ndim != 2:
         raise ValueError("No decoded material voxels are available.")
+    if source_voxel_coords.shape != (len(projected_positions), 3, 3) or source_barycentrics.shape != (len(projected_positions), 3):
+        raise ValueError("Every projected texel requires three source voxel identities and barycentric weights.")
     color, alpha = layout['base_color'], layout['alpha']
     source = attributes.float()
     device = source.device
     if source[:, color].shape[1] != 3 or source[:, alpha].shape[1] != 1:
         raise ValueError("Material layout must contain three RGB channels and one alpha channel.")
     finite = torch.isfinite(source).all(dim=1)
-    if not finite.any().item():
-        raise ValueError("No finite decoded material voxels are available.")
-    clean = torch.where(finite[:, None], source, 0).clamp(0, 1)
+    if not finite.all().item():
+        raise RuntimeError(f"Material decoder produced {int((~finite).sum())} nonfinite voxels.")
+    clean = source.clamp(0, 1)
     # Keep raw channels as well: fully transparent colors remain representable.
     packed = torch.cat((clean, clean[:, color] * clean[:, alpha], finite[:, None].float()), dim=1).contiguous()
     channels = source.shape[1]
     sampler = SparseMaterialGrid(packed, coords, grid_size)
+    if sampler.out_of_bounds:
+        raise RuntimeError(f"Material decoder produced {sampler.out_of_bounds} out-of-bounds voxels.")
     values = torch.zeros((len(projected_positions), channels), device=device, dtype=torch.float32)
     valid = torch.zeros(len(projected_positions), dtype=torch.bool, device=device)
     changed = torch.zeros_like(valid)
-    bounds = source if finite.all().item() else source[finite]
     report = dict(total_voxels=len(source), nonfinite_voxels=int((~finite).sum().item()),
                   clamped_voxels=int((finite & ((source < 0) | (source > 1)).any(dim=1)).sum().item()),
-                  source_channel_min=bounds.amin(dim=0).tolist(), source_channel_max=bounds.amax(dim=0).tolist(),
+                  source_channel_min=source.amin(dim=0).tolist(), source_channel_max=source.amax(dim=0).tolist(),
                   out_of_bounds_voxels=sampler.out_of_bounds,
                   covered_texels=len(values),
-                  primary_missing=0, surface_recovered=0, normal_recovered=0, triangle_recovered=0)
-    del clean, source, bounds
+                  primary_missing=0, source_face_samples=0)
+    del clean, source
     epsilon = 1e-6
 
-    def query(points):
-        result = torch.zeros((len(points), channels), device=device, dtype=torch.float32)
-        supported = torch.zeros(len(points), dtype=torch.bool, device=device)
-        reweighted = torch.zeros_like(supported)
-        rows = torch.isfinite(points).all(dim=1).nonzero().flatten()
-        if not len(rows):
-            return result, supported, reweighted
-        samples = sampler.sample(((points[rows] - aabb_min) / voxel_size).contiguous(), chunk_size)
+    def unpack(samples):
         support = samples[:, -1:]
         usable = (support[:, 0] > epsilon) & torch.isfinite(samples).all(dim=1)
-        # FlexGEMM already normalizes occupied neighbors. A denominator below
-        # one only needs correction when nonfinite source voxels were excluded.
+        # Occupied neighbors are normalized. Account for tiny kernel weights
+        # at its boundary where the sampler's denominator clamp is active.
         denominator = torch.where((support - 1).abs() <= epsilon, 1, support.clamp_min(epsilon))
         straight = samples[:, :channels] / denominator
         alpha_mass = samples[:, alpha]
@@ -180,47 +107,37 @@ def bake_material_samples(
         rgb = torch.where(alpha_mass > epsilon,
                           samples[:, channels:channels + 3] / color_denominator,
                           straight[:, color])
-        reweighted[rows] = usable & ((rgb - straight[:, color]).abs().amax(dim=1) > 1 / 255)
+        reweighted = usable & ((rgb - straight[:, color]).abs().amax(dim=1) > 1 / 255)
         straight[:, color] = rgb
-        result[rows] = torch.where(usable[:, None], straight.clamp(0, 1), 0)
-        supported[rows] = usable
-        return result, supported, reweighted
+        result = torch.where(usable[:, None], straight.clamp(0, 1), 0)
+        return result, usable, reweighted
 
+    def query(points):
+        samples = sampler.sample(((points - aabb_min) / voxel_size).contiguous(), chunk_size)
+        return unpack(samples)
+
+    if not torch.isfinite(projected_positions).all().item():
+        raise RuntimeError("Material projection produced nonfinite positions.")
     for start in range(0, len(values), chunk_size):
         end = min(start + chunk_size, len(values))
         block, good, altered = query(projected_positions[start:end])
         missing = (~good).nonzero().flatten()
         report['primary_missing'] += len(missing)
         if len(missing):
-            recovered, found, adjusted = query(surface_positions[start:end][missing])
+            # FDG mesh vertices retain their original decoded voxel identity.
+            # Evaluate that triangle's material, even when its deformed world
+            # position lies outside all eight regular-grid kernel supports.
+            weights = source_barycentrics[start:end][missing]
+            vertex_coords = source_voxel_coords[start:end][missing]
+            samples, present = sampler.lookup(vertex_coords)
+            usable = present.all(1) & torch.isfinite(weights).all(1)
+            usable &= (weights >= 0).all(1) & (weights.sum(1) - 1).abs().le(1e-5)
+            recovered, found, adjusted = unpack((samples * weights[..., None]).sum(1))
+            found &= usable
             block[missing[found]] = recovered[found]
             altered[missing[found]] = adjusted[found]
             good[missing[found]] = True
-            report['surface_recovered'] += int(found.sum().item())
-        missing = (~good).nonzero().flatten()
-        if len(missing):
-            recovered, found, adjusted = _recover_source_triangles(
-                projected_positions[start:end][missing], source_triangles[start:end][missing],
-                source_barycentrics[start:end][missing], voxel_size, layout, query)
-            block[missing[found]] = recovered[found]
-            altered[missing[found]] = adjusted[found]
-            good[missing[found]] = True
-            report['triangle_recovered'] += int(found.sum().item())
-        # Half a voxel covers quantization uncertainty around the original
-        # surface. It cannot expand into an unbounded nearest-color search.
-        for direction in (0.5, -0.5):
-            missing = (~good).nonzero().flatten()
-            if not len(missing):
-                break
-            triangles = source_triangles[start:end][missing]
-            normals = torch.nn.functional.normalize(torch.linalg.cross(
-                triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0], dim=1), dim=1)
-            points = projected_positions[start:end][missing] + direction * voxel_size.min() * normals
-            recovered, found, adjusted = query(points)
-            block[missing[found]] = recovered[found]
-            altered[missing[found]] = adjusted[found]
-            good[missing[found]] = True
-            report['normal_recovered'] += int(found.sum().item())
+            report['source_face_samples'] += int(found.sum().item())
         values[start:end], valid[start:end], changed[start:end] = block, good, altered
     report['opacity_reweighted'] = int(changed.sum().item())
     report['zero_alpha_samples'] = int((valid & (values[:, alpha].flatten() <= epsilon)).sum().item())
@@ -231,8 +148,7 @@ def bake_material_samples(
         examples = (~valid).nonzero().flatten()[:4]
         report['unsupported_examples'] = dict(
             projected_grid=((projected_positions[examples] - aabb_min) / voxel_size).tolist(),
-            surface_grid=((surface_positions[examples] - aabb_min) / voxel_size).tolist(),
-            source_triangle_grid=((source_triangles[examples] - aabb_min) / voxel_size).tolist(),
+            source_voxel_coords=source_voxel_coords[examples].tolist(),
             barycentric=source_barycentrics[examples].tolist())
     return values, valid, report
 

@@ -43,7 +43,7 @@ def sparse_reference(features, coords, *, shape, grid, mode):
     return torch.stack(result).reshape(1, -1, features.shape[1])
 
 
-def bake(attrs, coords, points, *, surface=None, device='cpu', chunk_size=524288, triangles=None):
+def bake(attrs, coords, points, *, device='cpu', chunk_size=524288, triangles=None):
     positions = torch.tensor(points, dtype=torch.float32, device=device).reshape(-1, 3)
     triangles = torch.tensor([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]] if triangles is None else triangles, device=device)
     # Test fixture only: production obtains these coordinates from the BVH.
@@ -54,8 +54,7 @@ def bake(attrs, coords, points, *, surface=None, device='cpu', chunk_size=524288
         torch.tensor(attrs, dtype=torch.float32, device=device),
         torch.tensor(coords, dtype=torch.int32, device=device), LAYOUT,
         grid_size=torch.tensor([8, 8, 8], device=device), projected_positions=positions,
-        surface_positions=positions if surface is None else torch.tensor(surface, dtype=torch.float32, device=device),
-        source_triangles=triangles.unsqueeze(0).expand(len(positions), -1, -1),
+        source_voxel_coords=(triangles - .5).round().int().unsqueeze(0).expand(len(positions), -1, -1),
         source_barycentrics=barycentrics,
         aabb_min=torch.zeros(3, device=device), voxel_size=torch.ones(3, device=device),
         chunk_size=chunk_size,
@@ -71,7 +70,7 @@ class MaterialBakingTests(unittest.TestCase):
         self.assertTrue(valid.all())
         torch.testing.assert_close(values[0, :3], torch.tensor([1/3, 1/3, 1/3]))
         self.assertEqual(report['primary_missing'], 1)
-        self.assertEqual(report['triangle_recovered'], 1)
+        self.assertEqual(report['source_face_samples'], 1)
         self.assertEqual(report['unresolved'], 0)
 
     def test_face_recovery_does_not_borrow_a_nearby_parallel_surfaces_color(self):
@@ -82,8 +81,7 @@ class MaterialBakingTests(unittest.TestCase):
                                     [[2.5, 2.5, .5]], triangles=triangle)
         self.assertTrue(valid.all())
         torch.testing.assert_close(values[0, :3], torch.tensor([0., 0., 1.]))
-        self.assertEqual(report['triangle_recovered'], 1)
-        self.assertEqual(report['normal_recovered'], 0)
+        self.assertEqual(report['source_face_samples'], 1)
 
     def test_source_face_color_interpolation_respects_opacity(self):
         blue, transparent = [0., 0., 1., .5, .5, 1.], [0., 0., 0., .5, .5, 0.]
@@ -95,14 +93,6 @@ class MaterialBakingTests(unittest.TestCase):
         torch.testing.assert_close(values[0, 5], torch.tensor(2/3))
         self.assertEqual(report['opacity_reweighted'], 1)
 
-    def test_supported_face_midpoints_can_reconstruct_when_a_corner_has_no_data(self):
-        attrs = [[.2, .3, .4, .5, .6, 1.]] * 4
-        triangle = [[.5, .5, .5], [6.5, .5, .5], [.5, 6.5, .5]]
-        values, valid, report = bake(attrs, [[0, 0, 0], [6, 0, 0], [3, 3, 0], [0, 3, 0]],
-                                    [[2.5, 2.5, .5]], triangles=triangle)
-        self.assertTrue(valid.all())
-        torch.testing.assert_close(values[0], torch.tensor(attrs[0]))
-        self.assertEqual(report['triangle_recovered'], 1)
 
     def test_source_face_reconstruction_does_not_extrapolate_outside_the_face(self):
         triangle = [[.5, .5, .5], [6.5, .5, .5], [.5, 6.5, .5]]
@@ -110,7 +100,7 @@ class MaterialBakingTests(unittest.TestCase):
                                [[0, 0, 0], [6, 0, 0], [0, 6, 0]],
                                [[6.5, 6.5, .5]], triangles=triangle)
         self.assertFalse(valid.any())
-        self.assertEqual(report['triangle_recovered'], 0)
+        self.assertEqual(report['source_face_samples'], 0)
 
     def test_tiny_source_triangles_with_anisotropic_voxels(self):
         scale = torch.tensor([1/1536, 1/768, 1/512])
@@ -120,12 +110,11 @@ class MaterialBakingTests(unittest.TestCase):
         values, valid, report = bake_material_samples(
             torch.tensor([[.2, .3, .4, .5, .6, 1.]] * 3),
             torch.tensor([[0, 0, 0], [6, 0, 0], [0, 6, 0]]), LAYOUT,
-            grid_size=torch.tensor([8, 8, 8]), projected_positions=point, surface_positions=point,
-            source_triangles=triangle.unsqueeze(0), source_barycentrics=torch.full((1, 3), 1/3),
+            grid_size=torch.tensor([8, 8, 8]), projected_positions=point, source_voxel_coords=torch.tensor([[[0, 0, 0], [6, 0, 0], [0, 6, 0]]]), source_barycentrics=torch.full((1, 3), 1/3),
             aabb_min=origin, voxel_size=scale)
         self.assertTrue(valid.all())
         torch.testing.assert_close(values[0], torch.tensor([.2, .3, .4, .5, .6, 1.]))
-        self.assertEqual(report['triangle_recovered'], 1)
+        self.assertEqual(report['source_face_samples'], 1)
 
     def test_clamping_is_reported_separately_from_missing_support(self):
         _, valid, report = bake([[1.0001, -.0001, .4, .5, .6, 1.]], [[0, 0, 0]], [[.5, .5, .5]])
@@ -142,12 +131,11 @@ class MaterialBakingTests(unittest.TestCase):
         values, valid, report = bake_material_samples(
             torch.tensor([[0., 0., 1., .5, .6, 1.]] * 2),
             torch.tensor([[0, 0, 0], [6, 6, 0]]), LAYOUT,
-            grid_size=torch.tensor([8, 8, 8]), projected_positions=point, surface_positions=point,
-            source_triangles=triangle, source_barycentrics=barycentric,
+            grid_size=torch.tensor([8, 8, 8]), projected_positions=point, source_voxel_coords=torch.tensor([[[0, 0, 0], [6, 6, 0], [6, 6, 0]]]), source_barycentrics=barycentric,
             aabb_min=torch.zeros(3), voxel_size=torch.ones(3))
         self.assertTrue(valid.all())
         torch.testing.assert_close(values[0], torch.tensor([0., 0., 1., .5, .6, 1.]))
-        self.assertEqual(report['triangle_recovered'], 1)
+        self.assertEqual(report['source_face_samples'], 1)
 
     def test_fully_opaque_volume_matches_upstream_interpolation(self):
         generator = torch.Generator().manual_seed(42)
@@ -195,17 +183,6 @@ class MaterialBakingTests(unittest.TestCase):
         self.assertEqual(values.count_nonzero(), 0)
         self.assertEqual(report['primary_missing'], 0)
 
-    def test_missing_material_recovers_from_displayed_surface(self):
-        values, valid, report = bake([[.2, .3, .4, .5, .6, 1]], [[0, 0, 0]],
-                                    [[6., 6., 6.]], surface=[[.5, .5, .5]])
-        self.assertTrue(valid.all())
-        self.assertEqual(report['surface_recovered'], 1)
-        torch.testing.assert_close(values[0, :3], torch.tensor([.2, .3, .4]))
-
-    def test_missing_material_recovers_within_half_a_voxel(self):
-        _, valid, report = bake([[.2, .3, .4, .5, .6, 1]], [[0, 0, 0]], [[.5, .5, 1.7]])
-        self.assertTrue(valid.all())
-        self.assertEqual(report['normal_recovered'], 1)
 
     def test_distant_missing_sample_is_reported_instead_of_borrowing_a_color(self):
         values, valid, report = bake([[.2, .3, .4, .5, .6, 1]], [[0, 0, 0]], [[6., 6., 6.]])
@@ -215,17 +192,12 @@ class MaterialBakingTests(unittest.TestCase):
         self.assertEqual(report['covered_texels'], 1)
         self.assertEqual(report['unsupported_examples']['projected_grid'], [[6., 6., 6.]])
 
-    def test_nonfinite_source_voxel_does_not_contaminate_valid_neighbor(self):
-        values, valid, report = bake([[.8, .6, .4, .2, .7, 1], [float('nan'), 0, 0, 0, 0, 1]],
-                                    [[0, 0, 0], [1, 0, 0]], [[1., .5, .5]])
-        torch.testing.assert_close(values[0], torch.tensor([.8, .6, .4, .2, .7, 1]))
-        self.assertTrue(valid.all())
-        self.assertEqual(report['nonfinite_voxels'], 1)
-
-    def test_nonfinite_query_is_not_sampled(self):
-        _, valid, report = bake([[.2, .3, .4, .5, .6, 1]], [[0, 0, 0]], [[float('nan'), .5, .5]])
-        self.assertFalse(valid.any())
-        self.assertEqual(report['unresolved'], 1)
+    def test_nonfinite_values_report_the_malformed_stage(self):
+        with self.assertRaisesRegex(RuntimeError, 'decoder produced 1 nonfinite'):
+            bake([[float('nan'), 0, 0, 0, 0, 1], [.8, .6, .4, .2, .7, 1]],
+                 [[0, 0, 0], [1, 0, 0]], [[.5, .5, .5]])
+        with self.assertRaisesRegex(RuntimeError, 'projection produced nonfinite'):
+            bake([[.2, .3, .4, .5, .6, 1]], [[0, 0, 0]], [[float('nan'), .5, .5]])
 
     def test_physical_channel_bounds_are_enforced_before_interpolation(self):
         values, valid, report = bake([[-.2, 1.2, .5, -1, 2, 1.1]], [[0, 0, 0]], [[.5, .5, .5]])
@@ -313,7 +285,7 @@ class ExportPatchTests(unittest.TestCase):
         cls.addClassCleanup(cls.directory.cleanup)
         source = Path(cls.directory.name)
         root = Path(__file__).resolve().parents[1]
-        for relative in ['o-voxel/o_voxel/postprocess.py', 'trellis2/pipelines/trellis2_image_to_3d.py']:
+        for relative in ['o-voxel/o_voxel/postprocess.py', 'trellis2/pipelines/trellis2_image_to_3d.py', 'trellis2/models/sc_vaes/fdg_vae.py']:
             path = source / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text((root / relative).read_text(encoding='utf-8'), encoding='utf-8', newline='\n')
@@ -322,12 +294,15 @@ class ExportPatchTests(unittest.TestCase):
                                 capture_output=True, text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
+        for relative in ['o-voxel/o_voxel/postprocess.py', 'trellis2/pipelines/trellis2_image_to_3d.py',
+                         'trellis2/models/sc_vaes/fdg_vae.py']:
+            compile((source / relative).read_text(encoding='utf-8'), relative, 'exec')
         exporter = (source / 'o-voxel/o_voxel/postprocess.py').read_text(encoding='utf-8')
         cls.exporter = exporter
         cls.pipeline_source = (source / 'trellis2/pipelines/trellis2_image_to_3d.py').read_text(encoding='utf-8')
         block = exporter[exporter.index('    # Sample straight PBR'):exporter.index('    # --- Texture Post-Processing')]
         definition = ('def execute(attr_volume, coords, attr_layout, grid_size, valid_pos, pos, mask, '
-                      'orig_tri_verts, uvw, aabb, voxel_size, texture_size, verbose=False, use_tqdm=False):\n'
+                      'source_voxel_coords, uvw, aabb, voxel_size, texture_size, verbose=False, use_tqdm=False):\n'
                       + block + '    return attrs, bake_report\n')
         namespace = {'torch': torch}
         exec(compile(definition, 'patched-exporter', 'exec'), namespace)
@@ -336,11 +311,10 @@ class ExportPatchTests(unittest.TestCase):
     def invoke(self, point):
         mask = torch.tensor([[True, False], [False, False]])
         positions = torch.tensor(point).repeat(2, 2, 1)
-        triangle = torch.tensor([[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]])
         with patch.dict(sys.modules, {'material_baking': material_baking}):
             return self.execute(torch.tensor([[0., 0., 0., .5, .5, 1.]]), torch.tensor([[0, 0, 0]]),
                                 LAYOUT, torch.tensor([8, 8, 8]), torch.tensor([point]), positions, mask,
-                                triangle, torch.tensor([[1 - point[0] - point[1], point[0], point[1]]]),
+                                torch.full((1, 3, 3), -1, dtype=torch.int32), torch.tensor([[1 - point[0] - point[1], point[0], point[1]]]),
                                 torch.tensor([[0., 0., 0.], [8., 8., 8.]]),
                                 torch.ones(3), 2)
 
@@ -354,6 +328,25 @@ class ExportPatchTests(unittest.TestCase):
         self.assertEqual(attrs[0, 0, 5], 1)
         self.assertEqual(report['unresolved'], 0)
 
+    def test_exporter_projects_using_the_decoded_source_independently_of_working_geometry(self):
+        original = (torch.ones(3, 3), torch.tensor([[0, 1, 2]]), torch.zeros(3, 3, dtype=torch.int32))
+        supplied = []
+
+        class Source:
+            def __init__(self, *args, **kwargs): supplied.extend(args)
+            def project(self, points): return points, original[2].unsqueeze(0), torch.ones(1, 3) / 3
+
+        start = self.exporter.index('    # Map these positions back')
+        end = self.exporter.index('    # Sample straight PBR')
+        definition = ('def project(valid_pos, material_source, cumesh):\n'
+                      + self.exporter[start:end] + '    return valid_pos, source_voxel_coords, uvw\n')
+        namespace = {}
+        exec(compile(definition, 'project-material-reference', 'exec'), namespace)
+        with patch.dict(sys.modules, {'material_source': SimpleNamespace(DecodedMaterialSource=Source)}):
+            namespace['project'](torch.zeros(1, 3), original, SimpleNamespace(cuBVH=None))
+        for actual, expected in zip(supplied, original):
+            self.assertIs(actual, expected)
+
     def test_actual_export_block_accepts_reconstructed_source_face_material(self):
         mask = torch.tensor([[True, False], [False, False]])
         point = torch.tensor([[2.5, 2.5, .5]])
@@ -362,60 +355,12 @@ class ExportPatchTests(unittest.TestCase):
         with patch.dict(sys.modules, {'material_baking': material_baking}):
             baked, report = self.execute(attrs, torch.tensor([[0, 0, 0], [6, 0, 0], [0, 6, 0]]), LAYOUT,
                                          torch.tensor([8, 8, 8]), point, point.repeat(2, 2, 1), mask,
-                                         triangle, torch.full((1, 3), 1/3),
+                                         torch.tensor([[[0, 0, 0], [6, 0, 0], [0, 6, 0]]]), torch.full((1, 3), 1/3),
                                          torch.tensor([[0., 0., 0.], [8., 8., 8.]]), torch.ones(3), 2)
         torch.testing.assert_close(baked[0, 0, :3], torch.tensor([1/3, 1/3, 1/3]))
-        self.assertEqual(report['triangle_recovered'], 1)
+        self.assertEqual(report['source_face_samples'], 1)
         self.assertEqual(report['unresolved'], 0)
 
-    def test_material_projection_uses_the_source_before_cap_faces_are_created(self):
-        vertices = torch.tensor([[0., 0, 0], [1., 0, 0], [0., 1, 0]])
-        faces = torch.tensor([[0, 1, 2]])
-        capped_vertices = torch.cat((vertices, vertices + torch.tensor([2., 0, 0])))
-        capped_faces = torch.cat((faces, faces + 3))
-
-        class Mesh:
-            def init(self, *args):
-                pass
-
-            def fill_holes(self, **kwargs):
-                self.num_vertices, self.num_faces = 6, 2
-
-            def read(self):
-                return capped_vertices, capped_faces
-
-        class BVH:
-            def __init__(self, source_vertices, source_faces):
-                self.vertices, self.faces = source_vertices, source_faces
-
-            def unsigned_distance(self, points, **kwargs):
-                # For this fixture, the cap center projects to B=(1,0,0) on
-                # the source. A BVH containing the synthetic cap chooses it.
-                face = 0 if len(self.faces) == 1 else 1
-                weights = [0., 1., 0.] if face == 0 else [1/3] * 3
-                return None, torch.tensor([face]), torch.tensor([weights])
-
-        start = self.exporter.index('    # Initialize CUDA mesh handler')
-        end = self.exporter.index('    if use_tqdm:\n        pbar.set_description("Cleaning mesh")')
-        definition = ('def prepare(vertices, faces, cumesh, verbose=False, use_tqdm=False):\n'
-                      + self.exporter[start:end]
-                      + '    return material_vertices, material_faces, material_bvh, vertices, faces, bvh\n')
-        namespace = {'torch': torch}
-        exec(compile(definition, 'prepare-reference', 'exec'), namespace)
-        source_vertices, source_faces, source_bvh, output_vertices, output_faces, geometry_bvh = namespace['prepare'](
-            vertices, faces, SimpleNamespace(CuMesh=Mesh, cuBVH=BVH))
-        self.assertEqual(len(source_bvh.faces), 1)
-        self.assertEqual(len(geometry_bvh.faces), 2)
-        self.assertIs(source_vertices, vertices)
-        self.assertIs(source_faces, faces)
-        start = self.exporter.index('    # Map these positions back')
-        end = self.exporter.index('    # Sample straight PBR')
-        definition = ('def project(valid_pos, material_bvh, material_vertices, material_faces, bvh, vertices, faces):\n'
-                      + self.exporter[start:end] + '    return valid_pos\n')
-        exec(compile(definition, 'project-material', 'exec'), namespace)
-        projected = namespace['project'](torch.tensor([[7/3, 1/3, 0.]]), source_bvh, source_vertices,
-                                        source_faces, geometry_bvh, output_vertices, output_faces)
-        torch.testing.assert_close(projected, torch.tensor([[1., 0., 0.]]))
 
     def test_decoder_retains_uncapped_material_source_until_export(self):
         tree = ast.parse(self.pipeline_source)
@@ -428,7 +373,7 @@ class ExportPatchTests(unittest.TestCase):
                 self.vertices, self.faces = vertices, faces
                 self.__dict__.update(kwargs)
 
-        mesh = SimpleNamespace(vertices=torch.zeros(3, 3), faces=torch.tensor([[0, 1, 2]]))
+        mesh = SimpleNamespace(vertices=torch.zeros(3, 3), faces=torch.tensor([[0, 1, 2]]), vertex_voxel_coords=torch.zeros(3, 3, dtype=torch.int32))
         mesh.fill_holes = lambda: self.fail('Hole filling must wait until the material reference is retained.')
         voxel = SimpleNamespace(coords=torch.zeros(1, 4, dtype=torch.int32), feats=torch.ones(1, 6),
                                 shape=torch.Size([1, 6]), spatial_shape=torch.Size([1, 1, 1]))
@@ -440,3 +385,4 @@ class ExportPatchTests(unittest.TestCase):
         self.assertIs(output[0].vertices, mesh.vertices)
         self.assertIs(output[0].faces, mesh.faces)
         self.assertIs(output[0].attrs, voxel.feats)
+        self.assertIs(output[0].vertex_voxel_coords, mesh.vertex_voxel_coords)

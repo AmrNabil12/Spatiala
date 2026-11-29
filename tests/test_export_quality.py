@@ -56,8 +56,13 @@ class ExportQualityTests(unittest.TestCase):
     def test_default_worker_runs_upstream_generation_and_export(self):
         from runpod.server import GenerationParams, Trellis2Engine
 
-        mesh = SimpleNamespace(faces=[(0, 1, 2)], vertices=[], coords=[], attrs=[],
+        mesh = SimpleNamespace(faces=[(0, 1, 2)], vertices=[], coords=[], attrs=[], vertex_voxel_coords=[],
                                layout={}, voxel_size=1 / 1536, simplify=Mock())
+        decoded_source = (mesh.vertices, mesh.faces, mesh.vertex_voxel_coords)
+        def simplify(target):
+            mesh.vertices = ["moved vertex"]
+            mesh.faces = [(2, 1, 0)]
+        mesh.simplify.side_effect = simplify
         engine = Trellis2Engine()
         engine.low_vram = True
         engine.status = "ready"
@@ -82,5 +87,8 @@ class ExportQualityTests(unittest.TestCase):
         engine._pipeline.decode_shape_slat.assert_not_called()
         mesh.simplify.assert_called_once_with(16_777_216)
         self.assertIs(exporter.call_args.kwargs["faces"], mesh.faces)
+        for actual, expected in zip(exporter.call_args.kwargs["material_source"],
+                                    decoded_source):
+            self.assertIs(actual, expected)
         self.assertEqual(stages, ["diffusion_inference", "simplifying_mesh",
                                   "baking_textures", "exporting_glb"])
