@@ -17,7 +17,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
@@ -95,20 +95,34 @@ class InferenceEngine(Protocol):
     def generate_glb(self, image: Image.Image, params: GenerationParams, out_path: Path) -> Path: ...
 
 
+def _exception_chain(exc: BaseException):
+    pending, seen = [exc], set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending.extend(e for e in (current.__context__, current.__cause__) if e is not None)
+
+
 def _is_oom_like(exc: BaseException) -> bool:
-    """Return True for PyTorch or C++ extension (e.g. CuMesh) CUDA out-of-memory errors."""
-    message = str(exc).lower()
-    return "out of memory" in message or "cudaerrormemoryallocation" in message or type(exc).__name__ == "OutOfMemoryError"
+    for error in _exception_chain(exc):
+        message = str(error).lower()
+        if (isinstance(error, MemoryError) or type(error).__name__ == "OutOfMemoryError"
+                or "out of memory" in message or "cudaerrormemoryallocation" in message):
+            return True
+    return False
 
 
 def _clear_oom_traceback_frames(exc: BaseException) -> None:
-    """Release GPU tensors pinned in failed kernel/autotune stack frames before OOM retry."""
-    tb = getattr(exc, "__traceback__", None)
-    if tb is not None:
-        try:
-            traceback.clear_frames(tb)
-        except Exception:
-            pass
+    for error in _exception_chain(exc):
+        if error.__traceback__ is not None:
+            traceback.clear_frames(error.__traceback__)
+
+
+class GenerationMemoryError(RuntimeError):
+    """Report the original failing stage through both worker endpoints."""
 
 
 class Trellis2Engine:
@@ -186,7 +200,8 @@ class Trellis2Engine:
                 "image_revision": os.environ.get("SPATIALA_REVISION", "unknown"),
             }
 
-    def _release_vram(self, offload_models: bool = False) -> None:
+    def _release_vram(self, offload_models: bool = False) -> bool:
+        recovered = True
         if offload_models and self.low_vram and self._pipeline is not None:
             models = list(getattr(self._pipeline, "models", {}).values())
             for name in ("image_cond_model", "rembg_model"):
@@ -194,10 +209,18 @@ class Trellis2Engine:
                 if model is not None:
                     models.append(model)
             for model in models:
-                model.cpu()
+                try:
+                    model.cpu()
+                except Exception:
+                    recovered = False
+                    log.exception("Could not offload %s during recovery", type(model).__name__)
+            decoder = getattr(self._pipeline, "models", {}).get("shape_slat_decoder")
+            if decoder is not None and hasattr(decoder, "low_vram"):
+                decoder.low_vram = False  # Upstream resets this only on normal return.
         gc.collect()
         if self._torch is not None and self._torch.cuda.is_available():
             self._torch.cuda.empty_cache()
+        return recovered
 
     def validate_pipeline_gpu(self, pipeline_type: str) -> None:
         if self.vram_gb is None:
@@ -210,18 +233,23 @@ class Trellis2Engine:
 
     def _run_once(
         self, image: Image.Image, params: GenerationParams, out_path: Path,
-        pipeline_type: str, on_stage: Callable[[str], None] | None = None,
+        pipeline_type: str, on_stage: Callable[[str], None] | None = None, probe=None,
     ) -> Path:
         def emit(stage: str) -> None:
             if on_stage is not None:
                 on_stage(stage)
+
+        def call(stage, fn, *args, **kwargs):
+            if probe is None:
+                return fn(*args, **kwargs)
+            return probe.call(stage, fn, *args, **kwargs)
 
         mesh = glb = None
         temporary = out_path.with_name(f".export-{uuid.uuid4().hex}.glb")
         try:
             emit("diffusion_inference")
             log.info("Vanilla upstream inference pipeline=%s seed=%d", pipeline_type, params.seed)
-            mesh = self._pipeline.run(
+            mesh = call("pipeline.run", self._pipeline.run,
                 image, seed=params.seed, preprocess_image=params.preprocess_image,
                 pipeline_type=pipeline_type,
             )[0]
@@ -229,9 +257,9 @@ class Trellis2Engine:
                      round(1 / mesh.voxel_size), len(mesh.vertices), len(mesh.faces), len(mesh.coords))
             emit("simplifying_mesh")
             # Microsoft example.py applies this face limit before GLB export.
-            mesh.simplify(16_777_216)
+            call("simplifying_mesh", mesh.simplify, 16_777_216)
             emit("baking_textures")
-            glb = self._o_voxel.postprocess.to_glb(
+            glb = call("9.to_glb", self._o_voxel.postprocess.to_glb,
                 vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
                 coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
                 aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
@@ -240,29 +268,64 @@ class Trellis2Engine:
                 remesh_project=params.remesh_project, verbose=True,
             )
             emit("exporting_glb")
-            glb.export(str(temporary), extension_webp=params.extension_webp)
+            call("exporting_glb", glb.export, str(temporary), extension_webp=params.extension_webp)
             _atomic_replace(temporary, out_path)
             return out_path
         finally:
             temporary.unlink(missing_ok=True)
             del mesh, glb
-            self._release_vram()
 
     def generate_glb(
         self, image: Image.Image, params: GenerationParams, out_path: Path,
         on_stage: Callable[[str], None] | None = None,
     ) -> Path:
-        if self.status != "ready" or self._pipeline is None:
-            raise RuntimeError(f"Model is not ready (status={self.status}, error={self.error})")
-        self.validate_pipeline_gpu(params.pipeline_type)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
+        stage = "initializing"
+        def update(name):
+            nonlocal stage
+            stage = name
+            if on_stage is not None:
+                on_stage(name)
+
         with self._gpu_lock:
-            try:
-                return self._run_once(image, params, out_path, params.pipeline_type, on_stage)
-            except Exception as exc:
-                _clear_oom_traceback_frames(exc)
-                self._release_vram(offload_models=True)
-                raise
+            if self.status != "ready" or self._pipeline is None:
+                raise RuntimeError(f"Model is not ready (status={self.status}, error={self.error})")
+            self.validate_pipeline_gpu(params.pipeline_type)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            session = nullcontext(None)
+            if os.environ.get("SPATIALA_MEM_PROFILE") == "1":
+                if __package__:
+                    from .memory_probe import profile_job
+                else:  # Docker runs uvicorn server:app in /app
+                    from memory_probe import profile_job
+                # Sync /generate deletes its temporary GLB directory at request exit.
+                parent = out_path.parent
+                if not _JOB_ID_RE.fullmatch(parent.name):
+                    parent = _default_jobs_dir() / "profiles"
+                session = profile_job(self, parent, params, _is_oom_like)
+            with session as probe:
+                try:
+                    output = self._run_once(image, params, out_path, params.pipeline_type, update, probe)
+                    self._release_vram()
+                    return output
+                except Exception as exc:
+                    oom = _is_oom_like(exc)
+                    _clear_oom_traceback_frames(exc)
+                    try:
+                        recovered = self._release_vram(offload_models=True)
+                    except Exception:
+                        recovered = False
+                        log.exception("Memory cleanup failed")
+                    if not recovered:
+                        with self._state_lock:
+                            self.status, self.stage = "error", "recovery_failed"
+                            self.error = "GPU memory cleanup failed. Restart this worker."
+                    if oom:
+                        where = (probe.failure if probe else None) or stage
+                        raise GenerationMemoryError(
+                            f"Memory exhausted during {where}: {exc}. "
+                            "Inspect worker GPU usage and the SPATIALA_MEM_PROFILE trace."
+                        ) from exc
+                    raise
 
 
 @dataclass
@@ -526,7 +589,7 @@ class JobManager:
                 record.stage = "failed"
                 record.stage_started_at = fail_ts
                 record.error = f"{failed_stage}: {type(exc).__name__}: {exc}"
-                if _is_oom_like(exc):
+                if _is_oom_like(exc) and not isinstance(exc, GenerationMemoryError):
                     record.error += " (memory exhausted at the requested settings; check GPU and host memory)"
                 record.finished_at = fail_ts
                 self._write_status(record)
@@ -776,7 +839,10 @@ def create_app(
         pil_image = _decode_uploaded_image(await image.read())
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "mesh.glb"
-            resolved_engine.generate_glb(pil_image, params, out_path)
+            try:
+                resolved_engine.generate_glb(pil_image, params, out_path)
+            except GenerationMemoryError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
             payload = out_path.read_bytes()
         return Response(
             content=payload,

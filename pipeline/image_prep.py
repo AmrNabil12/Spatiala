@@ -36,6 +36,8 @@ def enhance_image_for_3d(
 
     with Image.open(image_path) as source:
         prepared = ImageOps.exif_transpose(source).convert("RGB")
+        if os.getenv("SPATIALA_MEM_PROFILE") == "1":
+            log.info("Gemini input size=%s oriented=%s mode=%s", source.size, prepared.size, prepared.mode)
         encoded = io.BytesIO()
         prepared.save(encoded, format="PNG")
 
@@ -60,6 +62,8 @@ def enhance_image_for_3d(
     try:
         with Image.open(io.BytesIO(payload)) as result:
             result.load()
+            if os.getenv("SPATIALA_MEM_PROFILE") == "1":
+                log.info("Gemini upload result size=%s mode=%s path=%s", result.size, result.mode, destination)
             result.save(temporary, format="PNG")
         os.replace(temporary, destination)
     finally:

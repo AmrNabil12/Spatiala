@@ -16,6 +16,8 @@ Set these values through RunPod's environment/secret configuration:
 | `TRELLIS2_MODEL_ID` | Defaults to `microsoft/TRELLIS.2-4B` |
 | `HF_HOME` | Weight cache; auto-detected under persistent storage |
 | `TRELLIS2_JOBS_DIR` | Results and queue metadata; auto-detected under persistent storage |
+| `SPATIALA_MEM_PROFILE` | Set to `1` for opt-in CUDA stage/memory diagnostics; off by default |
+| `SPATIALA_MEM_DIR` | Optional persistent parent directory for diagnostic profiles |
 
 Mount storage at `/runpod-volume` or `/workspace` to preserve weights and results across restarts. The RunPod gateway can have separate authentication from the worker. The client uses `TRELLIS2_POD_URL`/`TRELLIS2_API_KEY` for the 24 GB endpoint and `TRELLIS2_1536_POD_URL`/`TRELLIS2_1536_API_KEY` for the 96 GB endpoint.
 
@@ -61,3 +63,7 @@ The server invokes `pipeline.run()` with the requested pipeline type, seed and p
 Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. Texture projection, FlexGEMM interpolation, clipping, UV inpainting, opacity/material handling and GLB conversion are entirely upstream.
 
 Custom material sampling, separate decoded-surface BVHs, texel recovery, opacity reweighting, edge padding, LayerNorm batching, decoder cache rewrites and local CuMesh corrections have been removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
+
+## Memory diagnostics and recovery
+
+The [OOM integration notes](OOM-investigation.md) describe the supplied investigation, the actual 1024-cascade mesh-assembly failure, improved exception cleanup, and the opt-in probe/replay tools. Diagnostics do not change generation settings or patch the vendored runtime. The first-job OOM still requires a GPU capture to validate a remedy.

@@ -1,0 +1,365 @@
+"""Opt-in, one-worker CUDA diagnostics. All persisted tensor descriptions are CPU metadata."""
+from __future__ import annotations
+
+import contextlib
+import functools
+import gc
+import hashlib
+import importlib
+import inspect
+import json
+import logging
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from unittest.mock import patch
+
+from PIL import Image
+
+log = logging.getLogger(__name__)
+
+
+def _smi():
+    try:
+        return subprocess.check_output(["nvidia-smi"], stderr=subprocess.STDOUT, text=True, timeout=8)
+    except (OSError, subprocess.SubprocessError) as error:
+        return str(error)
+
+
+class MemoryProbe:
+    def __init__(self, engine, directory, is_oom):
+        self.p = engine._pipeline
+        self.torch = engine._torch
+        self.cuda = self.torch.cuda
+        self.directory = directory
+        self.is_oom = is_oom
+        self.stack = []
+        self.step = None
+        self.failure = None
+        self.seen_ops = set()
+        self.owner = threading.get_ident()
+        self.models = dict(self.p.models)
+        for name in ("image_cond_model", "rembg_model"):
+            helper = getattr(self.p, name, None)
+            if helper is not None:
+                self.models[name] = getattr(helper, "model", helper)
+
+    def event(self, event, **data):
+        print(json.dumps(dict(event=event, time=time.time(), **data), default=str),
+              file=self.stream, flush=True)
+
+    def facts(self, x, *, spatial=False):
+        if isinstance(x, Image.Image):
+            return dict(size=x.size, mode=x.mode)
+        if isinstance(x, self.torch.Tensor):
+            return dict(shape=list(x.shape), dtype=str(x.dtype), device=str(x.device))
+        if hasattr(type(x), "feats"):
+            f = self.facts(x.feats)
+            f["tokens"] = x.feats.shape[0]
+            if hasattr(type(x), "coords"):
+                f["coords"] = list(x.coords.shape)
+                cached = x.get_spatial_cache("shape")
+                if cached is not None:
+                    f["spatial_shape"] = list(cached)
+                elif spatial and x.coords.shape[0]:
+                    # Computing the vendor property allocates on CUDA and mutates its cache.
+                    coords = x.coords.detach().cpu().numpy()
+                    f["spatial_shape"] = (coords[:, 1:].max(axis=0) + 1).tolist()
+                else:
+                    f["spatial_shape"] = "see sampler input / not cached"
+            return f
+        if isinstance(x, dict):
+            return {k: self.facts(v) for k, v in x.items() if k not in ("pred_x_t", "pred_x_0")}
+        if isinstance(x, (tuple, list)):
+            return [self.facts(v) for v in x[:8]]
+        if isinstance(x, (int, float, str, bool)) or x is None:
+            return x
+        return type(x).__name__
+
+    def residency(self):
+        result = {}
+        for name, module in self.models.items():
+            sizes, seen = {}, set()
+            for tensor in (*module.parameters(), *module.buffers()):
+                storage = tensor.untyped_storage()
+                key = (str(tensor.device), storage.data_ptr())
+                if key in seen:
+                    continue
+                seen.add(key)
+                group = f"{tensor.device}/{tensor.dtype}"
+                sizes[group] = sizes.get(group, 0) + storage.nbytes()
+            result[name] = sizes
+        return result
+
+    def stats(self):
+        c = self.cuda
+        free, total = c.mem_get_info()
+        stats = c.memory_stats()
+        return dict(allocated=c.memory_allocated(), reserved=c.memory_reserved(),
+                    peak=c.max_memory_allocated(), peak_reserved=c.max_memory_reserved(),
+                    free=free, total=total, inactive_split=stats.get("inactive_split_bytes.all.current"),
+                    alloc_retries=stats.get("num_alloc_retries"), ooms=stats.get("num_ooms"))
+
+    @staticmethod
+    def merge(frame, stats):
+        for key in ("peak", "peak_reserved"):
+            frame[key] = max(frame[key], stats[key])
+
+    def enter(self, name, data, detailed):
+        # CUDA has one pair of peak counters per device. Transfer the old peak before
+        # resetting, then fold every completed child back into its parent.
+        self.cuda.synchronize()
+        stats = self.stats()
+        if self.stack:
+            self.merge(self.stack[-1], stats)
+        self.cuda.reset_peak_memory_stats()
+        frame = dict(name=name, peak=stats["allocated"], peak_reserved=stats["reserved"],
+                     start=time.monotonic(), detailed=detailed)
+        self.stack.append(frame)
+        stats.update(peak=stats["allocated"], peak_reserved=stats["reserved"])
+        self.event("enter", stage=name, step=self.step, mem=stats, data=data,
+                   grad=self.torch.is_grad_enabled(), inference=self.torch.is_inference_mode_enabled(),
+                   residency=self.residency() if detailed else None)
+        return frame
+
+    def leave(self, output=None, failed=False):
+        frame = self.stack[-1]
+        if not failed:
+            self.cuda.synchronize()
+        stats = self.stats()
+        self.merge(frame, stats)
+        self.stack.pop()
+        if self.stack:
+            self.merge(self.stack[-1], frame)
+        stats.update(peak=frame["peak"], peak_reserved=frame["peak_reserved"])
+        self.event("exit", stage=frame["name"], step=self.step, failed=failed, mem=stats,
+                   elapsed=time.monotonic() - frame["start"], output=output,
+                   residency=self.residency() if frame["detailed"] else None)
+
+    def dump(self, error):
+        if self.failure is not None or not self.is_oom(error):
+            return
+        self.failure = " / ".join(f["name"] for f in self.stack)
+        def save(name, write):
+            try:
+                write(self.directory / name)
+            except Exception as failure:
+                log.warning("CUDA diagnostic %s unavailable: %s", name, failure)
+        try:
+            mem = self.stats()
+        except RuntimeError:
+            mem = {}
+        self.event("oom", stage=self.failure, step=self.step, message=str(error), mem=mem)
+        save("snapshot.pickle", lambda p: self.cuda.memory._dump_snapshot(str(p)))
+        save("memory-summary.txt", lambda p: p.write_text(self.cuda.memory_summary()))
+        save("traceback.txt", lambda p: p.write_text("".join(traceback.format_exception(
+            type(error), error, error.__traceback__))))
+        save("live-tensors.jsonl", self.live_tensors)
+        save("nvidia-smi-oom.txt", lambda p: p.write_text(_smi()))
+
+    def live_tensors(self, path):
+        with path.open("w") as output:
+            for obj in gc.get_objects():
+                try:
+                    if isinstance(obj, self.torch.Tensor) and obj.is_cuda:
+                        print(json.dumps(dict(id=id(obj), storage=obj.untyped_storage().data_ptr(),
+                                              **self.facts(obj))), file=output)
+                except (ReferenceError, RuntimeError, TypeError):
+                    continue
+
+    @contextlib.contextmanager
+    def stage(self, name, data=None, detailed=True):
+        frame = self.enter(name, data, detailed)
+        try:
+            yield frame
+            self.leave(frame.get("output"))
+        except BaseException as error:
+            try:
+                self.dump(error)
+                # A forward that raised never ran its normal post-hook.
+                if any(item is frame for item in self.stack):
+                    while self.stack[-1] is not frame:
+                        self.leave(failed=True)
+                    self.leave(failed=True)
+            except Exception:
+                log.exception("Failed to finish CUDA diagnostics")
+            raise
+
+    def call(self, name, fn, *args, **kwargs):
+        with self.stage(name, self.facts((args, kwargs))) as frame:
+            result = fn(*args, **kwargs)
+            frame["output"] = self.facts(result)
+            if name == "2.condition":
+                frame["output"]["cond_tokens"] = result["cond"].shape[1]
+            elif name == "3.sparse_structure":
+                frame["output"]["coord_count"] = result.shape[0]
+            return result
+
+    def hook(self, cleanup, module, name):
+        def before(mod, args):
+            data = dict(inputs=self.facts(args))
+            if hasattr(mod, "low_vram"):
+                data["low_vram"] = mod.low_vram
+            if hasattr(mod, "chunk_size"):
+                data["chunk_size"] = mod.chunk_size
+            self.enter(name, data, name.startswith("forward."))
+        def after(mod, args, output):
+            self.leave(self.facts(output))
+        cleanup.callback(module.register_forward_pre_hook(before).remove)
+        cleanup.callback(module.register_forward_hook(after).remove)
+
+    def dispatch(self, cleanup, mod, names):
+        # Observe the callable actually invoked. A config string or installed wheel
+        # alone does not establish that the failing stage used it.
+        for name in names:
+            original = getattr(mod, name, None)
+            if not callable(original):
+                continue
+            def observed(*args, _fn=original, _name=name, **kw):
+                if threading.get_ident() == self.owner:
+                    label = next((s["name"] for s in reversed(self.stack)
+                                  if s["name"].startswith(("sample.", "8.", "9.", "2.", "1.", "5."))), "job")
+                    key = (label, mod.__name__, _name)
+                    if key not in self.seen_ops:
+                        self.seen_ops.add(key)
+                        self.event("dispatch", stage=label, step=self.step, op=".".join(key[1:]))
+                    if mod.__name__ in ("nvdiffrast.torch", "cumesh.remeshing",
+                                        "trellis2.models.sc_vaes.fdg_vae"):
+                        with self.stage(mod.__name__ + "." + _name, detailed=False):
+                            return _fn(*args, **kw)
+                return _fn(*args, **kw)
+            cleanup.enter_context(patch.object(mod, name, observed))
+
+    def cascade(self, original, *args, **kwargs):
+        # Three phases share one upstream method including quantization and model
+        # transfers. Trace only its two source boundaries on this inference thread.
+        if sys.gettrace() is not None:
+            self.event("warning", message="Debugger active: cascade line boundaries unavailable")
+            return self.call("cascade", original, *args, **kwargs)
+        source, start = inspect.getsourcelines(original)
+        marks = {}
+        for marker, label in [("# Upsample", "5.upsample_quantize"), ("# Sample structured latent", "6.shape.high")]:
+            i = next(i for i, line in enumerate(source) if line.strip() == marker)
+            marks[start + i + 1] = label
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno in marks:
+                self.leave()
+                metadata = {k: frame.f_locals[k] for k in ("resolution", "lr_resolution", "hr_resolution",
+                            "max_num_tokens", "num_tokens") if k in frame.f_locals}
+                if "num_tokens" in metadata:
+                    metadata["under_budget"] = metadata["num_tokens"] < metadata["max_num_tokens"]
+                    metadata["resolution_reduced"] = metadata["hr_resolution"] < metadata["resolution"]
+                if "coords" in frame.f_locals:
+                    metadata["coords"] = self.facts(frame.f_locals["coords"])
+                self.enter(marks.pop(frame.f_lineno), metadata, True)
+            return local
+        def trace(frame, event, arg):
+            return local if frame.f_code is original.__func__.__code__ else None
+        with self.stage("cascade"):
+            self.enter("4.shape.low", self.facts(args), True)
+            try:
+                sys.settrace(trace)
+                result = original(*args, **kwargs)
+            finally:
+                sys.settrace(None)
+            self.leave()
+            return result
+
+    def instrument(self, cleanup):
+        p = self.p
+        def wrap(obj, name, wrapper):
+            original = getattr(obj, name)
+            cleanup.enter_context(patch.object(obj, name, functools.partial(wrapper, original)))
+
+        for method, label in (("preprocess_image", "1.preprocess"), ("get_cond", "2.condition"),
+                              ("sample_sparse_structure", "3.sparse_structure"),
+                              ("sample_shape_slat", "shape.direct"), ("sample_tex_slat", "7.texture"),
+                              ("decode_latent", "8.decode_latent"), ("decode_shape_slat", "8.shape_decode"),
+                              ("decode_tex_slat", "8.texture_decode")):
+            wrap(p, method, functools.partial(self.call, label))
+        wrap(p, "sample_shape_slat_cascade", self.cascade)
+        wrap(p.models["shape_slat_decoder"], "upsample", functools.partial(self.call, "5.decoder_upsample"))
+
+        def sample(fn, model, noise, *args, **kw):
+            name = next(k for k, v in p.models.items() if v is model)
+            data = dict(noise=self.facts(noise, spatial=True), args=self.facts(kw))
+            with self.stage("sample." + name, data):
+                self.step = 0
+                try:
+                    return fn(model, noise, *args, **kw)
+                finally:
+                    self.step = None
+        def step_once(fn, *args, **kw):
+            self.step += 1
+            with self.stage(f"step.{self.step}", detailed=False):
+                return fn(*args, **kw)
+        for sampler in (p.sparse_structure_sampler, p.shape_slat_sampler, p.tex_slat_sampler):
+            wrap(sampler, "sample", sample)
+            wrap(sampler, "sample_once", step_once)
+        for name, module in p.models.items():
+            self.hook(cleanup, module, "forward." + name)
+        for i, block in enumerate(getattr(p.models.get("shape_slat_flow_model_1024"), "blocks", ())):
+            self.hook(cleanup, block, "block." + str(i))
+        # DINOv3 invokes individual layers directly, bypassing model.forward.
+        if hasattr(self.models["image_cond_model"], "layer"):
+            self.hook(cleanup, self.models["image_cond_model"].layer[0], "forward.dino_layer0")
+        if "rembg_model" in self.models:
+            self.hook(cleanup, self.models["rembg_model"], "forward.rembg")
+
+        from trellis2.modules.attention import config as dense
+        from trellis2.modules.sparse import config as sparse
+        self.event("backends", dense=dense.BACKEND, sparse=sparse.ATTN, convolution=sparse.CONV)
+        modules = {"trellis2.modules.attention.full_attn": ["_naive_sdpa"],
+                   "trellis2.models.sc_vaes.fdg_vae": ["flexible_dual_grid_to_mesh"],
+                   "nvdiffrast.torch": ["rasterize", "interpolate"],
+                   "cumesh.remeshing": ["remesh_narrow_band_dc"]}
+        if sparse.CONV == "flex_gemm":
+            modules["trellis2.modules.sparse.conv.conv_flex_gemm"] = ["sparse_submanifold_conv3d"]
+        for backend in {dense.BACKEND, sparse.ATTN}:
+            if backend in {"flash_attn", "flash_attn_3"}:
+                mod = "flash_attn" if backend == "flash_attn" else "flash_attn_interface"
+                modules[mod] = ["flash_attn_" + prefix + suffix + "_func"
+                                for prefix in ("", "varlen_") for suffix in ("qkvpacked", "kvpacked")]
+                modules[mod] += ["flash_attn_func", "flash_attn_varlen_func"]
+            elif backend == "sdpa":
+                modules["torch.nn.functional"] = ["scaled_dot_product_attention"]
+            elif backend == "xformers":
+                modules["xformers.ops"] = ["memory_efficient_attention"]
+        for mod, names in modules.items():
+            try:
+                self.dispatch(cleanup, importlib.import_module(mod), names)
+            except ImportError as error:
+                self.event("import_error", module=mod, message=str(error))
+
+
+@contextlib.contextmanager
+def profile_job(engine, parent, params, is_oom):
+    directory = Path(os.getenv("SPATIALA_MEM_DIR", str(parent))) / ("profile-" + uuid.uuid4().hex)
+    directory.mkdir(parents=True)
+    probe = MemoryProbe(engine, directory, is_oom)
+    with contextlib.ExitStack() as cleanup:
+        probe.stream = cleanup.enter_context((directory / "events.jsonl").open("w"))
+        (directory / "nvidia-smi-before.txt").write_text(_smi())
+        keys = ["ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND", "SPARSE_DEBUG", "ATTN_DEBUG",
+                "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "SPATIALA_REVISION"]
+        probe.event("environment", torch=probe.torch.__version__, cuda=probe.torch.version.cuda,
+                    gpu=probe.cuda.get_device_name(), pid=os.getpid(), model=engine.model_id,
+                    params=params.model_dump(), low_vram=engine.low_vram, allocator=probe.cuda.get_allocator_backend(),
+                    env={k: os.getenv(k) for k in keys}, config=getattr(probe.p, "_pretrained_args", {}),
+                    source={m.__name__: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
+                            for m in [inspect.getmodule(type(probe.p)), inspect.getmodule(type(engine))]},
+                    model_dtypes={k: str(getattr(v, "dtype", None)) for k, v in probe.models.items()})
+        try:
+            probe.cuda.memory._record_memory_history(max_entries=50000)
+            cleanup.callback(probe.cuda.memory._record_memory_history, enabled=None)
+        except (AttributeError, RuntimeError, TypeError) as error:
+            probe.event("warning", message=f"Memory history unavailable: {error}")
+        probe.instrument(cleanup)
+        log.info("CUDA memory profile: %s", directory)
+        with probe.stage("job"):
+            yield probe

@@ -50,6 +50,8 @@ The upstream runtime performs image conditioning and background removal, sparse-
 
 The runtime source matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. There are no custom decoder, normalization, material-baking or native CuMesh processing patches. The upstream token-budget default is `49152`; cascade logic can reduce internal geometry resolution when the budget is exceeded. The worker logs the decoded resolution.
 
+The worker offers opt-in stage/memory profiling with `SPATIALA_MEM_PROFILE=1` and clears chained exception frames during failed-job recovery. These serving diagnostics leave the model source and default generation settings unchanged. See the [OOM integration notes](runpod/OOM-investigation.md) for capture and dedicated-worker replay instructions.
+
 ## 4. Export geometry and materials
 
 Microsoft's decoder performs its original hole filling. The worker follows the upstream example's `mesh.simplify(16_777_216)` step, then calls the unmodified `o_voxel.postprocess.to_glb()` with the requested texture size, decimation target and remesh settings. Remeshing defaults to enabled, matching Microsoft's example.
