@@ -347,7 +347,10 @@ def profile_job(engine, parent, params, is_oom):
         (directory / "nvidia-smi-before.txt").write_text(_smi())
         keys = ["ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND", "SPARSE_DEBUG", "ATTN_DEBUG",
                 "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "SPATIALA_REVISION"]
-        probe.event("environment", torch=probe.torch.__version__, cuda=probe.torch.version.cuda,
+        from trellis2.models.sc_vaes.fdg_vae import flexible_dual_grid_to_mesh
+        mesh_source = Path(flexible_dual_grid_to_mesh.__code__.co_filename)
+        probe.event("environment", mesh_converter_sha256=hashlib.sha256(mesh_source.read_bytes()).hexdigest(),
+                    mesh_converter_path=str(mesh_source), torch=probe.torch.__version__, cuda=probe.torch.version.cuda,
                     gpu=probe.cuda.get_device_name(), pid=os.getpid(), model=engine.model_id,
                     params=params.model_dump(), low_vram=engine.low_vram, allocator=probe.cuda.get_allocator_backend(),
                     env={k: os.getenv(k) for k in keys}, config=getattr(probe.p, "_pretrained_args", {}),

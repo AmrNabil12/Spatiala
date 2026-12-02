@@ -106,13 +106,15 @@ RUN pip install plyfile && \
 # CPU-safe sanity check (avoid importing CUDA-initializing extensions at build time)
 RUN python -c "import fastapi, uvicorn, trimesh, cv2, PIL; from transformers import DINOv3ViTModel; from importlib.util import find_spec; from pathlib import Path; assert Path(find_spec('o_voxel').origin).parent == Path('/usr/local/lib/python3.10/dist-packages/o_voxel')"
 
-# Use the unmodified upstream runtime over the cached CUDA dependencies.
+# Install the pinned runtime over the cached CUDA dependencies.
 FROM native-deps AS runtime
 COPY --link trellis2 /opt/TRELLIS.2/trellis2
 COPY --link o-voxel/o_voxel/ /usr/local/lib/python3.10/dist-packages/o_voxel/
 COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 
 WORKDIR /app
+COPY --link runpod/mesh_workspace.py /app/
+RUN python /app/mesh_workspace.py /usr/local/lib/python3.10/dist-packages/o_voxel/convert/flexible_dual_grid.py
 COPY --link runpod/server.py runpod/memory_probe.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.

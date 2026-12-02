@@ -61,6 +61,8 @@ def read_trace(job_dir):
         if e["event"] == "exit" and e["stage"] == "sample.shape_slat_flow_model_1024":
             data["hr_peak_bytes"] = e["mem"]["peak"]
             data["hr_peak_increment_bytes"] = e["mem"]["peak"] - data["hr_entry_alloc_bytes"]
+        if e["event"] == "exit" and e["stage"] == "trellis2.models.sc_vaes.fdg_vae.flexible_dual_grid_to_mesh":
+            data["mesh_peak_alloc_bytes"] = e["mem"]["peak"]
         if e["event"] == "oom":
             data.update(failure_stage=e["stage"], failure_step=e["step"])
         if e["event"] == "exit" and e["stage"] == "job":
@@ -97,8 +99,11 @@ def run_cell(args):
     engine._load_worker()
     if engine.status != "ready":
         raise RuntimeError(f"Weight load failed: {engine.error}")
+    from trellis2.models.sc_vaes.fdg_vae import flexible_dual_grid_to_mesh
+    mesh_sha256 = digest(Path(flexible_dual_grid_to_mesh.__code__.co_filename).read_bytes())
     engine.validate_pipeline_gpu(args.pipeline)
-    params = server.GenerationParams(pipeline_type=args.pipeline, seed=args.seed, texture_size=args.texture)
+    params = server.GenerationParams(pipeline_type=args.pipeline, seed=args.seed, texture_size=args.texture,
+                                     decimation_target=args.decimation_target)
     payload = args.image.read_bytes()
     for index in range(1, args.repeat + 1):
         folder = args.out / str(index)
@@ -107,7 +112,7 @@ def run_cell(args):
         image = server._decode_uploaded_image(payload)
         row = dict(index=index, input_sha256=digest(payload), image_size=str(image.size),
                    seed=args.seed, pipeline=args.pipeline, texture=args.texture,
-                   worker_sha256=digest(Path(server.__file__).read_bytes()),
+                   worker_sha256=digest(Path(server.__file__).read_bytes()), mesh_converter_sha256=mesh_sha256,
                    gpu=torch.cuda.get_device_name(), torch_version=torch.__version__, cuda_version=torch.version.cuda,
                    pid=os.getpid(), quality="no GLB", status="failed")
         cuda = torch.cuda
@@ -168,6 +173,7 @@ def main():
     ap.add_argument("--out", required=True, type=Path, help="new output directory")
     ap.add_argument("--pipeline", choices=["512", "1024", "1024_cascade"], default="1024_cascade")
     ap.add_argument("--texture", type=int, choices=[1024, 2048], default=2048)
+    ap.add_argument("--decimation-target", type=int, default=300000, help="export target for this replay")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--repeat", type=int, default=1, help="consecutive jobs on one loaded engine per cell")
     ap.add_argument("--verify", action="store_true",
@@ -224,7 +230,7 @@ def main():
         folder.mkdir()
         cmd = [sys.executable, str(Path(__file__).resolve()), str(image.resolve()), "--cell",
                "--out", str(folder.resolve()), "--pipeline", pipeline, "--texture", str(texture),
-               "--seed", str(args.seed), "--repeat", str(args.repeat)]
+               "--decimation-target", str(args.decimation_target), "--seed", str(args.seed), "--repeat", str(args.repeat)]
         if args.stock_server:
             cmd += ["--stock-server", str(args.stock_server.resolve())]
             arm = "stock"
@@ -246,7 +252,7 @@ def main():
             info = json.loads(path.read_text()) if path.is_file() else dict(
                 status="worker_error", error=f"No result; worker exit {process.returncode}, see worker.log",
                 index=index, pipeline=pipeline, texture=texture, seed=args.seed, input_sha256=digest(image.read_bytes()))
-            row = dict(arm=arm, treatment=treatment, variant=variant, **info)
+            row = dict(arm=arm, treatment=treatment, variant=variant, decimation_target=args.decimation_target, **info)
             if args.verify and "pre_free_bytes" in row:
                 if cold is None:
                     cold = row

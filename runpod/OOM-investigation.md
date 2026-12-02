@@ -48,8 +48,9 @@ temporary wrappers are removed after the job. Profiling synchronizes CUDA and
 adds overhead; use an unprofiled comparison for timing.
 
 The 109 vendored Microsoft runtime files remain unchanged and hash-verified.
-No resolution, precision, sampler, geometry, texture, allocator or GPU-tier
-setting is changed by default. The replay harness's `--inference-mode` option
+The installed converter receives the buffer-lifetime change described below;
+no resolution, precision, sampler, geometry calculation, texture, allocator or
+GPU-tier setting is changed. The replay harness's `--inference-mode` option
 is an explicit experiment, not a production fix.
 
 ## Capture the next normal request
@@ -92,5 +93,44 @@ an explicitly supplied `--clean-image`; it never runs automatically. See
 The harness writes per-job results, stage CSV files and a comparison CSV. Its
 GLB checks establish that mesh and textures exist, not visual equivalence.
 There is no measured GPU before/after result establishing that these changes
-resolve the first-job mesh-assembly OOM. The next capture supplies the memory
-lifetime and coordinate counts needed to choose a targeted remedy.
+resolve the first-job mesh-assembly OOM.
+
+## Mesh workspace lifetime fix
+
+The downloaded profile for job `8bb107b12662`, running revision `d3c3bf5`,
+confirmed 19,512 high-resolution tokens and an OOM during weighted triangle
+construction. Its two neighbor-coordinate tensors occupied 5,019,774,096 bytes
+(4.675 GiB) in distinct CUDA storages after their final read. Lookup keys and
+quad indices have separate storage. Keeping the neighbor coordinates alive
+through triangle construction unnecessarily raised the live-memory peak.
+
+`mesh_workspace.py` checks the stock converter's SHA-256, then inserts
+`del edge_neighbor_voxel, connected_voxel` at the start of inference triangle
+construction. The Docker runtime stage applies this to the installed copy;
+the checked-in Microsoft source and training branch stay unchanged. No neural
+operations, vertex calculations, quad comparisons or triangle ordering change.
+An unexpected source revision fails the build rather than applying a loose
+text replacement.
+
+The expected installed converter SHA-256 is
+`ce14681d5adfc4fdcf9c9920b0e2d7ff990aafbd7e69d3d1589b13c07831d73e`.
+The profiler's environment event and replay results record
+`mesh_converter_sha256` from the function bound by the shape decoder.
+
+CPU fixtures compare original and patched tensor-operation fingerprints,
+vertices and ordered triangles, including weighted, tied, empty and geometric
+splits. A CUDA canary additionally uses the native hash extension when available.
+The 4.675 GiB is baseline storage made eligible for reuse, not a measured
+reduction in the patched GPU peak. End-to-end success and later-stage peaks
+still require replay on the rebuilt RTX 4090 worker.
+
+Keep the incident's settings for that replay:
+
+```powershell
+.\venv\Scripts\python.exe .\generate.py --backend trellis2 --no-enhance-2d --pipeline-type 1024_cascade --seed 42 --decimation-target 2000000 --trellis-texture-size 2048 .\examples\knight.png
+```
+
+For three serial jobs on a dedicated worker process, use the replay harness with
+`--pipeline 1024_cascade --seed 42 --texture 2048 --decimation-target 2000000
+--unprofiled --verify` and a new output directory. Enable profiling separately
+for a stage-level comparison against the baseline mesh peak of 22.618 GiB.
