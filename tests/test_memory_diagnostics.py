@@ -132,7 +132,12 @@ class MemoryDiagnosticsTests(unittest.TestCase):
         import time
         engine = Trellis2Engine()
         engine.status = "ready"
-        engine._pipeline = SimpleNamespace(run=Mock(side_effect=RuntimeError("CUDA out of memory")))
+
+        def decode_tex_slat(*args, **kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+        decode = types.FunctionType(decode_tex_slat.__code__, {"__name__": "trellis2.pipelines.trellis2_image_to_3d"})
+        engine._pipeline = SimpleNamespace(run=decode)
         raw = io.BytesIO()
         Image.new("RGB", (2, 2)).save(raw, "PNG")
         with tempfile.TemporaryDirectory() as folder, TestClient(create_app(
@@ -140,7 +145,7 @@ class MemoryDiagnosticsTests(unittest.TestCase):
             files = {"image": ("input.png", raw.getvalue(), "image/png")}
             response = client.post("/generate", files=files)
             self.assertEqual(response.status_code, 503)
-            self.assertIn("diffusion_inference", response.json()["detail"])
+            self.assertIn("8.texture_decode", response.json()["detail"])
             job = client.post("/jobs", files=files).json()["job_id"]
             for _ in range(200):
                 status = client.get("/jobs/" + job).json()
@@ -148,5 +153,35 @@ class MemoryDiagnosticsTests(unittest.TestCase):
                     break
                 time.sleep(.01)
             self.assertEqual(status["status"], "failed")
+            self.assertEqual(status["error"], response.json()["detail"])
+            self.assertNotIn("diffusion_inference", status["error"])
             self.assertIn("SPATIALA_MEM_PROFILE", status["error"])
             self.assertFalse(list(Path(folder).rglob("*.glb")))
+
+    def test_unprofiled_shape_oom_tracebacks(self):
+        from runpod.server import _pipeline_oom_stage
+
+        def decode_shape_slat(operation):
+            try:
+                operation()
+            except MemoryError as error:
+                raise RuntimeError("decoder failed") from error
+
+        def flexible_dual_grid_to_mesh():
+            raise MemoryError()
+
+        def other():
+            raise MemoryError()
+
+        shape = types.FunctionType(decode_shape_slat.__code__, {"__name__": "trellis2.pipelines.trellis2_image_to_3d"})
+        mesh = types.FunctionType(flexible_dual_grid_to_mesh.__code__, {"__name__": "o_voxel.convert.flexible_dual_grid"})
+        for call, expected in ((lambda: shape(mesh), "8.shape_decode / flexible_dual_grid_to_mesh"),
+                               (lambda: shape(other), "8.shape_decode"), (other, None)):
+            with self.subTest(stage=expected):
+                try:
+                    call()
+                except (MemoryError, RuntimeError) as exc:
+                    _clear_oom_traceback_frames(exc)
+                    self.assertEqual(_pipeline_oom_stage(exc), expected)
+                else:
+                    self.fail("Expected an allocation failure")

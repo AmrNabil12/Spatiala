@@ -115,6 +115,24 @@ def _is_oom_like(exc: BaseException) -> bool:
     return False
 
 
+def _pipeline_oom_stage(exc: BaseException) -> str | None:
+    """Identify a decoder from its traceback without instrumenting successful jobs."""
+    pipeline = "trellis2.pipelines.trellis2_image_to_3d"
+    stages = {
+        (pipeline, "decode_shape_slat"): "8.shape_decode",
+        (pipeline, "decode_tex_slat"): "8.texture_decode",
+    }
+    decoder = None
+    for error in _exception_chain(exc):
+        for frame, _ in traceback.walk_tb(error.__traceback__):
+            key = (frame.f_globals.get("__name__"), frame.f_code.co_name)
+            if key == ("o_voxel.convert.flexible_dual_grid", "flexible_dual_grid_to_mesh"):
+                return "8.shape_decode / flexible_dual_grid_to_mesh"
+            if decoder is None:
+                decoder = stages.get(key)
+    return decoder
+
+
 def _clear_oom_traceback_frames(exc: BaseException) -> None:
     for error in _exception_chain(exc):
         if error.__traceback__ is not None:
@@ -320,9 +338,11 @@ class Trellis2Engine:
                             self.status, self.stage = "error", "recovery_failed"
                             self.error = "GPU memory cleanup failed. Restart this worker."
                     if oom:
-                        where = (probe.failure if probe else None) or stage
+                        where = probe.failure if probe else None
+                        if not where and stage == "diffusion_inference":
+                            where = _pipeline_oom_stage(exc)
                         raise GenerationMemoryError(
-                            f"Memory exhausted during {where}: {exc}. "
+                            f"Memory exhausted during {where or stage}: {exc}. "
                             "Inspect worker GPU usage and the SPATIALA_MEM_PROFILE trace."
                         ) from exc
                     raise
@@ -588,9 +608,12 @@ class JobManager:
                 record.status = "failed"
                 record.stage = "failed"
                 record.stage_started_at = fail_ts
-                record.error = f"{failed_stage}: {type(exc).__name__}: {exc}"
-                if _is_oom_like(exc) and not isinstance(exc, GenerationMemoryError):
-                    record.error += " (memory exhausted at the requested settings; check GPU and host memory)"
+                if isinstance(exc, GenerationMemoryError):
+                    record.error = str(exc)  # The engine has already identified the failing stage.
+                else:
+                    record.error = f"{failed_stage}: {type(exc).__name__}: {exc}"
+                    if _is_oom_like(exc):
+                        record.error += " (memory exhausted at the requested settings; check GPU and host memory)"
                 record.finished_at = fail_ts
                 self._write_status(record)
 
