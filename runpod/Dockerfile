@@ -115,6 +115,11 @@ COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 WORKDIR /app
 COPY --link runpod/mesh_workspace.py /app/
 RUN python /app/mesh_workspace.py /usr/local/lib/python3.10/dist-packages/o_voxel/convert/flexible_dual_grid.py
+# The FP32 input cast has reached its last use before the output cast in LayerNorm32.
+COPY --link runpod/layernorm-workspace.patch /app/
+RUN cd /opt/TRELLIS.2 && \
+    echo "f89c40abf3356f7b06fc85f0498cd77eefb677a0e0d370a43d14a735f4c40172  trellis2/modules/norm.py" | sha256sum -c - && \
+    git apply /app/layernorm-workspace.patch
 COPY --link runpod/server.py runpod/memory_probe.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.

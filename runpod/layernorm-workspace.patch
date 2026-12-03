@@ -1,0 +1,9 @@
+--- a/trellis2/modules/norm.py
++++ b/trellis2/modules/norm.py
+@@ -7,5 +7,6 @@ class LayerNorm32(nn.LayerNorm):
+     def forward(self, x: torch.Tensor) -> torch.Tensor:
+         x_dtype = x.dtype
+         x = manual_cast(x, torch.float32)
+         o = super().forward(x)
++        del x  # Allow the CUDA allocator to reuse the FP32 input for the output cast.
+         return manual_cast(o, x_dtype)

@@ -48,7 +48,7 @@ temporary wrappers are removed after the job. Profiling synchronizes CUDA and
 adds overhead; use an unprofiled comparison for timing.
 
 The 109 vendored Microsoft runtime files remain unchanged and hash-verified.
-The installed converter receives the buffer-lifetime change described below;
+The installed converter and LayerNorm receive the buffer-lifetime changes below;
 no resolution, precision, sampler, geometry calculation, texture, allocator or
 GPU-tier setting is changed. The replay harness's `--inference-mode` option
 is an explicit experiment, not a production fix.
@@ -92,8 +92,8 @@ an explicitly supplied `--clean-image`; it never runs automatically. See
 
 The harness writes per-job results, stage CSV files and a comparison CSV. Its
 GLB checks establish that mesh and textures exist, not visual equivalence.
-There is no measured GPU before/after result establishing that these changes
-resolve the first-job mesh-assembly OOM.
+Job `634f79982432` subsequently completed mesh assembly with the first fix,
+then reached a separate texture-decoder allocation limit, detailed below.
 
 ## Mesh workspace lifetime fix
 
@@ -120,9 +120,10 @@ The profiler's environment event and replay results record
 CPU fixtures compare original and patched tensor-operation fingerprints,
 vertices and ordered triangles, including weighted, tied, empty and geometric
 splits. A CUDA canary additionally uses the native hash extension when available.
-The 4.675 GiB is baseline storage made eligible for reuse, not a measured
-reduction in the patched GPU peak. End-to-end success and later-stage peaks
-still require replay on the rebuilt RTX 4090 worker.
+The 4.675 GiB is baseline storage made eligible for reuse. In the subsequent
+profile, the converter completed with a peak of 20.587 GiB, versus the failed
+baseline peak of 22.618 GiB. End-to-end success remained blocked by the later
+texture-decoder OOM.
 
 Keep the incident's settings for that replay:
 
@@ -134,3 +135,41 @@ For three serial jobs on a dedicated worker process, use the replay harness with
 `--pipeline 1024_cascade --seed 42 --texture 2048 --decimation-target 2000000
 --unprofiled --verify` and a new output directory. Enable profiling separately
 for a stage-level comparison against the baseline mesh peak of 22.618 GiB.
+
+## Texture LayerNorm workspace lifetime fix
+
+Job `634f79982432` ran image revision `ce995eb` with the expected mesh converter
+hash. All four 12-step samplers and shape decoding completed. Texture decoding
+then failed in `LayerNorm32` while converting its FP32 result back to FP16,
+before atlas baking or the requested 2,000,000-face export.
+
+At that cast, 21.026 GiB was allocated. The new FP16 output needed 2.823 GiB;
+driver-free memory was 1.814 GiB, with only 209.63 MiB reserved but unused.
+Two distinct FP32 tensors of shape `[23677703, 64]` were still live: the
+promoted input and normalized result, each occupying 6,061,491,968 bytes
+(5.645 GiB). The promoted input had finished its final read.
+
+The Docker runtime stage checks the original `trellis2/modules/norm.py`
+SHA-256, then applies `runpod/layernorm-workspace.patch`. It adds `del x`
+immediately after native normalization and before the output cast. This drops
+the local reference to the promoted input; references held by a caller or
+autograd retain their normal lifetimes. It affects the shared `LayerNorm32`
+implementation, with the same full-tensor operations, precision and ordering.
+The previous mesh fix stays installed, and the vendored source stays intact.
+
+Expected installed `norm.py` SHA-256:
+`299e8a5cf825e02a861f024e3959733709c1d41f71737c9d92dd135798cc3097`.
+The unmodified source SHA-256 checked during the build is
+`f89c40abf3356f7b06fc85f0498cd77eefb677a0e0d370a43d14a735f4c40172`.
+
+Regression tests compare the FP32 intermediates and FP16 output byte-for-byte,
+and verify that the temporary input is gone before the final cast under
+`no_grad`. They also compare outputs and gradients for FP16, BF16 and FP32,
+with affine parameters enabled and disabled.
+
+The 5.645 GiB is storage made eligible for reuse at the failed cast, not a
+measured reduction in the whole-job peak. Keep the original request above
+for a GPU replay. The full-size layer, subsequent sparse convolutions, final
+textured GLB and three consecutive jobs still need validation on the updated
+4090 image. The supplied verification archive is a separate, explicitly run
+GPU experiment; it is not executed during builds or normal API requests.
