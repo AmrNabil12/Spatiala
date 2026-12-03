@@ -48,7 +48,8 @@ temporary wrappers are removed after the job. Profiling synchronizes CUDA and
 adds overhead; use an unprofiled comparison for timing.
 
 The 109 vendored Microsoft runtime files remain unchanged and hash-verified.
-The installed converter and LayerNorm receive the buffer-lifetime changes below;
+The installed converter and LayerNorm receive the buffer-lifetime changes below,
+and low-VRAM decoding releases unused cache before CuMesh;
 no resolution, precision, sampler, geometry calculation, texture, allocator or
 GPU-tier setting is changed. The replay harness's `--inference-mode` option
 is an explicit experiment, not a production fix.
@@ -168,8 +169,75 @@ and verify that the temporary input is gone before the final cast under
 with affine parameters enabled and disabled.
 
 The 5.645 GiB is storage made eligible for reuse at the failed cast, not a
-measured reduction in the whole-job peak. Keep the original request above
-for a GPU replay. The full-size layer, subsequent sparse convolutions, final
-textured GLB and three consecutive jobs still need validation on the updated
-4090 image. The supplied verification archive is a separate, explicitly run
-GPU experiment; it is not executed during builds or normal API requests.
+measured reduction in the whole-job peak. Job `c8c5fb7d96a9` subsequently
+passed that cast and reached a FlexGEMM cache allocation, detailed below.
+The supplied verification archives are separate, explicitly run GPU
+experiments; they are not executed during builds or normal API requests.
+
+## Texture inference cache
+
+Despite `no_grad`, the texture decoder's weights retained `requires_grad=True`.
+The installed FlexGEMM custom autograd forward used `ctx.needs_input_grad`
+to select a cache with backward-only index tables. This led to the next OOM
+in job `c8c5fb7d96a9`, after the LayerNorm fix had worked.
+
+The worker now freezes only `pipeline.models["tex_slat_decoder"]` immediately
+after loading. Weights, precision, generation settings and the convolution
+algorithm are preserved. The optional probe records the actual native cache
+builder dispatch. CPU regressions check parameter flags and unchanged fixture
+outputs through the normal worker loader.
+
+The verification at `/runpod-volume/flexgemm-4090-PrOP7C` used the existing
+RTX 4090 image with this change in a temporary worker copy. The native
+comparison produced byte-identical features, neighbor maps, gray codes and
+sort indices. The full knight replay dispatched only the `_no_bwd` cache
+builder during texture decoding; that stage completed at a PyTorch peak of
+20.537 GiB. This validates the cache selection on this card and input.
+
+The replay then failed in `decode_latent -> fill_holes -> CuMesh.get_edges()`
+for 67,090,346 faces, before simplification or atlas baking. At failure,
+PyTorch held about 6.945 GiB live and 11.084 GiB unused reserve, while CUDA
+reported about 1.000 GiB free. PyTorch peak counters exclude CuMesh's direct
+CUDA allocations. No final GLB or three-job stability result is established.
+
+## Cache handoff to CuMesh
+
+For low-VRAM decoding, the installed pipeline now calls `torch.cuda.empty_cache()`
+immediately before each existing `m.fill_holes()` call. This releases reclaimable
+PyTorch allocator cache to the driver for CuMesh's native allocations. Live
+tensors, operation order, geometry calculations and output settings are preserved.
+The Docker build checks the stock pipeline SHA-256 before applying
+`runpod/cumesh-cache.patch`; the checked-in Microsoft source remains unchanged.
+
+Expected installed pipeline SHA-256:
+`bcd19723b59116e62705b675994818b5b43d43018bc40e6d7963e163cf36ded6`.
+The stock pipeline SHA-256 is
+`e2addfca672354284b23d1541a8f49228d5a727d49220fcb8512cca2cdd38ce9`.
+The optional probe records entry/exit around the cache release and native fill.
+CPU tests verify low-VRAM gating, ordering for two meshes, tensor storage identity,
+exact values and the installed source digest.
+
+The one-generation replay at `/runpod-volume/cumesh-4090-B5TZSF` succeeded on
+the same RTX 4090 with revision `9923030` and both fixes in temporary source
+copies. Settings were `1024_cascade`, seed 42, decimation target 2,000,000 and
+texture size 2048, with the repository knight image. Recorded handoff:
+
+| Counter | Before release | After release |
+| --- | ---: | ---: |
+| PyTorch live bytes | 7,457,224,192 | 7,457,224,192 |
+| PyTorch reserved bytes | 19,358,810,112 | 7,772,045,312 |
+| CUDA driver-free bytes | 5,385,224,192 | 16,971,988,992 |
+
+This returned 10.791 GiB to the driver without changing live allocation. The
+trace confirms the forward-only texture cache, completed hole filling,
+simplification and `to_glb`. The call took 141.612 seconds after model loading
+and produced a valid GLB with 1,932,187 exported vertices and two textures.
+Its SHA-256 is `049dc604001c83b8dfe2b009a20b0aaf772345a07c6fff188c38b0eaa43ece77c`.
+
+PyTorch's peak allocated counter was 23,509,883,392 bytes (21.895 GiB); it
+does not include CuMesh's direct CUDA allocations. After the call, allocated
+bytes were 8,563,712 and reserved bytes were 25,165,824; after the replay process
+exited, `nvidia-smi` reported 4 MiB used. `cumesh-feedback.zip` preserves the
+handoff, logs, result and full stage trace. This is one successful profiled
+input; visual quality, comparison with a successful reference GLB, other inputs
+and three consecutive unprofiled jobs remain unverified.

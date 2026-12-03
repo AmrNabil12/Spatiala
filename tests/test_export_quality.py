@@ -11,16 +11,24 @@ class ExportQualityTests(unittest.TestCase):
     def test_loader_keeps_pretrained_residency_and_operations(self):
         from runpod.server import Trellis2Engine
 
-        pipeline = SimpleNamespace(low_vram=False, cuda=Mock())
+        import torch
+
+        tex = torch.nn.Linear(4, 4)
+        shape = torch.nn.Linear(4, 4)
+        features = torch.arange(4, dtype=torch.float32)
+        with torch.no_grad():
+            reference = tex(features)
+        pipeline = SimpleNamespace(low_vram=False, cuda=Mock(),
+                                   models={"tex_slat_decoder": tex, "shape_slat_decoder": shape})
         factory = SimpleNamespace(from_pretrained=Mock(return_value=pipeline))
-        torch = SimpleNamespace(cuda=SimpleNamespace(
+        torch_stub = SimpleNamespace(cuda=SimpleNamespace(
             is_available=lambda: True,
             get_device_properties=lambda device: SimpleNamespace(
                 name="96 GB test GPU", total_memory=96 * 1024**3,
             ),
         ))
         modules = {
-            "torch": torch,
+            "torch": torch_stub,
             "o_voxel": SimpleNamespace(),
             "trellis2": SimpleNamespace(),
             "trellis2.pipelines": SimpleNamespace(Trellis2ImageTo3DPipeline=factory),
@@ -31,6 +39,10 @@ class ExportQualityTests(unittest.TestCase):
         }):
             engine._load_worker()
         self.assertEqual(engine.status, "ready")
+        self.assertFalse(any(p.requires_grad for p in tex.parameters()))
+        self.assertTrue(all(p.requires_grad for p in shape.parameters()))
+        with torch.no_grad():
+            self.assertTrue(torch.equal(reference.view(torch.uint8), tex(features).view(torch.uint8)))
         self.assertIs(engine._pipeline, pipeline)
         self.assertFalse(engine.low_vram)
         self.assertFalse(pipeline.low_vram)

@@ -285,6 +285,29 @@ class MemoryProbe:
         wrap(p, "sample_shape_slat_cascade", self.cascade)
         wrap(p.models["shape_slat_decoder"], "upsample", functools.partial(self.call, "5.decoder_upsample"))
 
+        # Bracket the external allocator handoff on the profiled generation thread.
+        from trellis2.representations.mesh.base import Mesh
+        original_fill = Mesh.fill_holes
+
+        def at_decode_boundary():
+            return threading.get_ident() == self.owner and self.stack and self.stack[-1]["name"] == "8.decode_latent"
+
+        def release_cache(fn, *args, **kwargs):
+            if at_decode_boundary():
+                with self.stage("8.release_cache_before_cumesh", detailed=False):
+                    return fn(*args, **kwargs)
+            return fn(*args, **kwargs)
+
+        @functools.wraps(original_fill)
+        def fill(mesh, *args, **kwargs):
+            if at_decode_boundary():
+                with self.stage("8.fill_holes", detailed=False):
+                    return original_fill(mesh, *args, **kwargs)
+            return original_fill(mesh, *args, **kwargs)
+
+        wrap(self.cuda, "empty_cache", release_cache)
+        cleanup.enter_context(patch.object(Mesh, "fill_holes", fill))
+
         def sample(fn, model, noise, *args, **kw):
             name = next(k for k, v in p.models.items() if v is model)
             data = dict(noise=self.facts(noise, spatial=True), args=self.facts(kw))
@@ -320,6 +343,10 @@ class MemoryProbe:
                    "cumesh.remeshing": ["remesh_narrow_band_dc"]}
         if sparse.CONV == "flex_gemm":
             modules["trellis2.modules.sparse.conv.conv_flex_gemm"] = ["sparse_submanifold_conv3d"]
+            modules["flex_gemm.kernels.cuda"] = [
+                "neighbor_map_post_process_for_masked_implicit_gemm_1",
+                "neighbor_map_post_process_for_masked_implicit_gemm_1_no_bwd",
+            ]
         for backend in {dense.BACKEND, sparse.ATTN}:
             if backend in {"flash_attn", "flash_attn_3"}:
                 mod = "flash_attn" if backend == "flash_attn" else "flash_attn_interface"

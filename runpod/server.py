@@ -191,7 +191,8 @@ class Trellis2Engine:
             if token:
                 os.environ.setdefault("HF_TOKEN", token)
             pipeline = Trellis2ImageTo3DPipeline.from_pretrained(self.model_id)
-            # Retain the pretrained model's residency settings and decoder kernels.
+            # FlexGEMM reads ctx.needs_input_grad even inside the pipeline's no_grad forward.
+            pipeline.models["tex_slat_decoder"].requires_grad_(False)
             self.low_vram = pipeline.low_vram
             self.stage = "moving_to_cuda"
             pipeline.cuda()

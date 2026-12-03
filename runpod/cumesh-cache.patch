@@ -1,0 +1,11 @@
+--- a/trellis2/pipelines/trellis2_image_to_3d.py
++++ b/trellis2/pipelines/trellis2_image_to_3d.py
+@@ -471,5 +471,8 @@
+         tex_voxels = self.decode_tex_slat(tex_slat, subs)
+         out_mesh = []
+         for m, v in zip(meshes, tex_voxels):
++            if self.low_vram:
++                # CuMesh allocates directly from CUDA when building mesh edges.
++                torch.cuda.empty_cache()
+             m.fill_holes()
+             out_mesh.append(
