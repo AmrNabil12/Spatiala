@@ -1,0 +1,14 @@
+--- a/o_voxel/postprocess.py
++++ b/o_voxel/postprocess.py
+@@ -5 +5 @@
+-import cv2
++from texture_padding import extend_uv_padding
+@@ -287,6 +287,2 @@
+-    # Inpainting: fill gaps (dilation) to prevent black seams at UV boundaries
+-    mask_inv = (~mask).astype(np.uint8)
+-    base_color = cv2.inpaint(base_color, mask_inv, 3, cv2.INPAINT_TELEA)
+-    metallic = cv2.inpaint(metallic, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+-    roughness = cv2.inpaint(roughness, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+-    alpha = cv2.inpaint(alpha, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
++    # Pad from covered surface samples before the renderer filters across UV seams.
++    extend_uv_padding(mask, base_color, metallic, roughness, alpha)

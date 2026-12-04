@@ -1,6 +1,6 @@
 # Spatiala RunPod worker
 
-The worker serves Microsoft's unmodified TRELLIS.2 generation and GLB exporter. The Docker build copies `trellis2/` and `o-voxel/` directly from this repository, with no processing patches. Imported revisions are recorded in [third-party notices](../THIRD_PARTY_NOTICES.md).
+The worker serves Microsoft's TRELLIS.2 generation pipeline. The Docker build copies the pinned runtime and applies worker overlays for memory use and GLB texture padding. Imported revisions are recorded in [third-party notices](../THIRD_PARTY_NOTICES.md).
 
 ## Configuration
 
@@ -50,7 +50,7 @@ The first Spatiala build had no registry cache and took about 43 minutes. The pr
 
 The workflow imports Spatiala's `:buildcache` and the previous `trellis2-runpod:buildcache`, and exports all intermediate layers with `mode=max`. The latter is a fallback for matching layers; incompatible layers still rebuild. Builds sharing this image/cache are serialized and are not interrupted by newer commits while warming the cache.
 
-The Dockerfile keeps native CUDA compilation in a cached dependency stage and copies the unmodified Python runtime into the final image with `COPY --link`. There is no source-patching stage or patched CuMesh overlay. Routine serving or Python-source changes reuse the native dependency cache; dependency/toolchain changes can require recompilation. Cache availability, CI queue time and registry transfers affect build duration.
+The Dockerfile keeps native CUDA compilation in a cached dependency stage and copies the pinned Python runtime into the final image with `COPY --link`, then applies source-hash-checked memory and texture-padding overlays. Native CuMesh code is unchanged. Routine serving or Python-source changes reuse the native dependency cache; dependency/toolchain changes can require recompilation. Cache availability, CI queue time and registry transfers affect build duration.
 
 Wait for publication before changing the RunPod image reference. A worker started before a build finishes can still pull the previous `latest`. Prefer the exact `:sha-<full-commit-sha>` tag for comparison runs. CI embeds that SHA as `SPATIALA_REVISION`; startup logs and `/health` expose it as `image_revision`. The `server_build` hash identifies only `server.py` and cannot identify changes to the decoder or exporter.
 
@@ -60,10 +60,26 @@ The retained runtime matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68
 
 The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. It uses the upstream token-budget default (`49152`) rather than a worker override. Microsoft can reduce cascade resolution when this budget is exceeded; the worker logs the resulting resolution.
 
-Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. Texture projection, FlexGEMM interpolation, clipping, UV inpainting, opacity/material handling and GLB conversion are entirely upstream.
+Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples.
 
-Custom material sampling, separate decoded-surface BVHs, texel recovery, opacity reweighting, edge padding, LayerNorm batching, decoder cache rewrites and local CuMesh corrections have been removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
+Custom material sampling, separate decoded-surface BVHs, texel recovery, opacity reweighting, LayerNorm batching, decoder cache rewrites and local CuMesh corrections have been removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
 
 ## Memory diagnostics and recovery
 
-The [OOM integration notes](OOM-investigation.md) describe the supplied investigation, the actual 1024-cascade mesh-assembly failure, improved exception cleanup, and the opt-in probe/replay tools. Diagnostics do not change generation settings or patch the vendored runtime. The first-job OOM still requires a GPU capture to validate a remedy.
+The [OOM integration notes](OOM-investigation.md) describe the staged investigation, exception cleanup, opt-in probe/replay tools, and the successful RTX 4090 knight replay with the memory fixes. A fresh GPU generation with the new UV padding, visual review and repeated-job stability remain to be verified.
+
+## UV padding validation
+
+`texture-padding.patch` replaces only the pinned exporter's Telea gap filling;
+`texture_padding.py` extends nearby covered samples into uncovered texels using
+OpenCV distance-transform labels. Directly baked samples, geometry, normals,
+UVs, material factors and atlas resolution are preserved. Tests cover black and
+transparent donors, shared PBR donors, empty/full coverage, and the patched
+exporter's actual CPU material assembly and texture dimensions.
+
+The supplied investigation attributed the repaired knight's dark seam marks to
+padding colors blending into nearby skin samples. Its full-resolution repair
+improved those marks, but dense UV islands still showed bleeding at coarse mip
+levels. This change addresses the padding stage; it cannot restore missing
+surface samples or guarantee artifact-free textures for all inputs. The provided
+GLB repair/render scripts were not rerun as part of the worker integration.
