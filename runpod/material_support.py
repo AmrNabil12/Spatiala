@@ -19,6 +19,25 @@ def _nearest_local(queries, lookup, radius=4):
     return result
 
 
+def _nearest_occupied(queries, coords):
+    """Streaming nearest voxel center for the rare queries missed by the local hash search."""
+    # Direct distances avoid subtracting large, almost equal squared norms at resolution 1536.
+    # Each float32 distance tile is at most 8 MiB, independent of mesh size.
+    best = torch.full((len(queries),), torch.inf, device=coords.device, dtype=torch.float32)
+    rows = torch.full((len(queries),), -1, device=coords.device, dtype=torch.int64)
+    for start in range(0, len(coords), 65536):
+        centers = coords[start:start + 65536].float() + 0.5
+        for first in range(0, len(queries), 32):
+            part = slice(first, first + 32)
+            distances = torch.cdist(queries[part].float(), centers,
+                                    compute_mode="donot_use_mm_for_euclid_dist")
+            distance, index = distances.min(dim=1)
+            better = distance < best[part]
+            rows[part] = torch.where(better, index + start, rows[part])
+            best[part] = torch.minimum(distance, best[part])
+    return rows, best
+
+
 def _retry_surface(queries, features, lookup):
     axis = torch.arange(2, dtype=torch.int32, device=queries.device)
     xyz = (queries - 0.5).floor().int()[:, None, :] + torch.cartesian_prod(axis, axis, axis)
@@ -61,6 +80,7 @@ def sample_surface_material(features, coords, grid_size, projected, surface):
 
     misses = int(missing.sum())
     display_interpolated = 0
+    outside_radius = 0
     if misses:
         missing_rows = missing.nonzero().flatten()
         recovered, supported = _retry_surface(surface[missing], features, lookup)
@@ -72,15 +92,30 @@ def sample_surface_material(features, coords, grid_size, projected, surface):
             retry = rows < 0
             if retry.any():
                 rows[retry] = _nearest_local(surface[remaining_rows[retry]], lookup)
-            remaining = int((rows < 0).sum())
-            if remaining:
-                raise ValueError(f"Material bake: {remaining}/{misses} unsupported texels have no "
-                                 "decoded donor within four voxels of either surface position")
+            far = rows < 0
+            outside_radius = int(far.sum())
+            if outside_radius:
+                texels = remaining_rows[far]
+                anchors = torch.stack((points[texels], surface[texels]), dim=1)
+                donors, distances = _nearest_occupied(anchors.reshape(-1, 3), coords)
+                distance, anchor = distances.reshape(-1, 2).min(dim=1)
+                if not torch.isfinite(distance).all():
+                    raise ValueError("Material bake: no finite distance to decoded material")
+                anchor = torch.where(finite[texels], anchor, 1)
+                donor = donors.reshape(-1, 2).gather(1, anchor[:, None]).flatten()
+                rows[far] = donor
+                # Retain enough provenance to inspect these specific extrapolations in a replay.
+                examples = list(zip(texels[:8].tolist(), anchor[:8].tolist(),
+                                    anchors[:8].tolist(), coords[donor[:8]].tolist(), distance[:8].tolist()))
+                print(f"Material extrapolation: count={outside_radius} "
+                      f"max_distance_voxels={float(distance.max()):.4f} "
+                      f"(covered_row, anchor_0_projected_1_surface, anchors_xyz, donor_xyz, distance)={examples}",
+                      flush=True)
             values[remaining_rows] = features[rows.long()].to(values.dtype)
     if not torch.isfinite(values).all():
         raise ValueError("Nonfinite decoded material reached the bake; inspect texture decoder output")
     quantized_zero = (values < 1 / 255).all(dim=1)
     print(f"Material support: covered={len(values)} invalid_projection={int((~finite).sum())} "
           f"unsupported={misses} display_interpolated={display_interpolated} nearest_voxel={misses - display_interpolated} unresolved=0 "
-          f"supported_zero_pbr={int((quantized_zero & ~missing).sum())}", flush=True)
+          f"outside_radius={outside_radius} supported_zero_pbr={int((quantized_zero & ~missing).sum())}", flush=True)
     return values

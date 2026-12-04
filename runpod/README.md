@@ -60,13 +60,13 @@ The retained runtime matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68
 
 The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. The dedicated 1536 endpoint requests the full grid and checks the decoded voxel size before export. A capacity failure surfaces as a job error. The other pipelines keep their upstream token budgets.
 
-Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples. For 1536 exports the worker also checks sparse interpolation weights at covered samples. A miss retries the displayed surface position, then searches for a decoded voxel center within four voxels. The worker logs the counts and stops export if it cannot find a donor.
+Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples. For 1536 exports the worker also checks sparse interpolation weights at covered samples. A miss retries the displayed surface position, then searches for a decoded voxel center within four voxels. For residual misses the worker streams the decoded voxel centers in tiles and takes the closest donor to either surface position. The log records their count, the maximum extrapolation distance in voxel units and examples of selected donors.
 
 The 1536 material-support path uses the decoded field and explicit interpolation support. It does not classify samples by color or apply character-specific masks. The former separate surface BVHs, opacity reweighting, LayerNorm batching and local CuMesh geometry corrections remain removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
 
 ## Memory diagnostics and recovery
 
-The [OOM integration notes](OOM-investigation.md) describe the staged investigation, exception cleanup, opt-in probe/replay tools, and the successful RTX 4090 knight replay with the memory fixes. A fresh GPU generation with the new UV padding, visual review and repeated-job stability remain to be verified.
+The [OOM integration notes](OOM-investigation.md) describe the staged investigation, exception cleanup, opt-in probe/replay tools, and the successful RTX 4090 knight replay with the memory fixes. The strict 1536 verification below records the subsequent full-resolution export; visual review and repeated-job stability remain pending.
 
 ## UV padding validation
 
@@ -93,7 +93,7 @@ eligibility remains unchanged. The previous c721c14 memory replay decoded at
 
 `material_support.py` uses the same native neighbor weights and feature reduction
 as FlexGEMM for directly supported material samples. Zero support triggers a
-surface-position interpolation retry and then a decoded voxel within four voxels.
+surface-position interpolation retry, then a local four-voxel search. Residual misses use the nearest occupied center across the decoded field.
 A valid black sample with support is retained. The nearest fallback is an
 approximation that can cross a material boundary on thin or adjacent surfaces.
 
@@ -102,4 +102,24 @@ by themselves prove a sparse lookup miss. After deployment, use the supplied
 same-resolution 1408 control to compare sampling on the same generated field,
 then run the strict 1536 check on the dedicated 96 GB worker. Capture the
 `Material support:` counters, sampled and decoded resolutions, device.csv and
-resulting GLB. Neither GPU validation has been completed for this patch.
+resulting GLB. Job f958bbc5fe29 on 6b30248 confirmed 52,916 high-resolution tokens and a 1536 decode. Its export stopped at four residual material misses.
+
+The residual-donor replay `knight-f958-volume-cache-1796384489` subsequently
+passed on the dedicated RTX PRO 6000 using a temporary candidate module over
+the same 6b30248 image. Five supplied native/CPU regressions passed on the worker.
+The generation sampled 52,916 tokens and decoded at 1536 with the same raw
+geometry and material-voxel counts as the incident. This bake had 28,443 misses:
+11,805 recovered by displayed-surface interpolation and 16,638 by nearest voxel,
+including 14 beyond the local radius. Maximum global extrapolation was 4.9905
+voxels; `unresolved=0` and `supported_zero_pbr=0`. Different UV packing means
+these texel counts need not match the earlier failed export's counts.
+
+The replay produced a textured GLB in 268.006 seconds excluding model loading.
+Its SHA-256 is `cccc367c2534e71bd99fb53e91dfc6ba401ee9bcefa7624f85673ee398c7bbd3`.
+Visual quality, other inputs and repeated-job stability remain unverified.
+For standalone worker-shell replays, explicitly set `HF_HOME=/runpod-volume/hf_cache`,
+`TRITON_CACHE_DIR=/runpod-volume/triton_cache` and
+`FLEX_GEMM_AUTOTUNE_CACHE_PATH=/runpod-volume/flex_gemm_autotune_cache.json` before
+starting Python. Such shells may not inherit the serving startup script's cache
+variables; an initial loading attempt was stopped with user approval after it
+began downloading a separate container-cache copy.
