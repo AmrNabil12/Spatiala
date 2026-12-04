@@ -3,7 +3,46 @@
 @@ -5 +5 @@
 -import cv2
 +from texture_padding import extend_uv_padding
-@@ -287,6 +287,2 @@
+@@ -33,0 +34 @@
++    check_material_support: bool = False,
+@@ -255,2 +256,15 @@
+-    orig_tri_verts = vertices[faces[face_id.long()]] # (N_new, 3, 3)
+-    valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
++    if check_material_support:
++        from material_support import sample_surface_material
++
++        face_id = face_id.long().reshape(-1)
++        valid_face = (face_id >= 0) & (face_id < len(faces))
++        tri = vertices[faces[face_id.clamp(0, len(faces) - 1)]]
++        projected = (tri * uvw.unsqueeze(-1)).sum(dim=1)
++        projected[~valid_face] = float('nan')
++        attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda')
++        attrs[mask] = sample_surface_material(
++            attr_volume, coords, grid_size, (projected - aabb[0]) / voxel_size,
++            (valid_pos - aabb[0]) / voxel_size).to(attrs.dtype)
++    else:
++        orig_tri_verts = vertices[faces[face_id.long()]] # (N_new, 3, 3)
++        valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
+@@ -258,9 +272,9 @@
+-    # Trilinear sampling from the attribute volume (Color, Material props)
+-    attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda')
+-    attrs[mask] = grid_sample_3d(
+-        attr_volume,
+-        torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
+-        shape=torch.Size([1, attr_volume.shape[1], *grid_size.tolist()]),
+-        grid=((valid_pos - aabb[0]) / voxel_size).reshape(1, -1, 3),
+-        mode='trilinear',
+-    )
++        # Trilinear sampling from the attribute volume (Color, Material props)
++        attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda')
++        attrs[mask] = grid_sample_3d(
++            attr_volume,
++            torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
++            shape=torch.Size([1, attr_volume.shape[1], *grid_size.tolist()]),
++            grid=((valid_pos - aabb[0]) / voxel_size).reshape(1, -1, 3),
++            mode='trilinear',
++        )
+@@ -287,6 +301,2 @@
 -    # Inpainting: fill gaps (dilation) to prevent black seams at UV boundaries
 -    mask_inv = (~mask).astype(np.uint8)
 -    base_color = cv2.inpaint(base_color, mask_inv, 3, cv2.INPAINT_TELEA)

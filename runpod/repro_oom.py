@@ -63,6 +63,8 @@ def read_trace(job_dir):
             data["hr_peak_increment_bytes"] = e["mem"]["peak"] - data["hr_entry_alloc_bytes"]
         if e["event"] == "exit" and e["stage"] == "trellis2.models.sc_vaes.fdg_vae.flexible_dual_grid_to_mesh":
             data["mesh_peak_alloc_bytes"] = e["mem"]["peak"]
+        if e["event"] == "enter" and e["stage"] == "6.shape.high":
+            data["sampled_resolution"] = e["data"].get("hr_resolution")
         if e["event"] == "oom":
             data.update(failure_stage=e["stage"], failure_step=e["step"])
         if e["event"] == "exit" and e["stage"] == "job":
@@ -171,7 +173,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("image", type=Path, help="exact original upload, or a saved input_enhanced.png")
     ap.add_argument("--out", required=True, type=Path, help="new output directory")
-    ap.add_argument("--pipeline", choices=["512", "1024", "1024_cascade"], default="1024_cascade")
+    ap.add_argument("--pipeline", choices=["512", "1024", "1024_cascade", "1536_cascade"], default="1024_cascade")
     ap.add_argument("--texture", type=int, choices=[1024, 2048], default=2048)
     ap.add_argument("--decimation-target", type=int, default=300000, help="export target for this replay")
     ap.add_argument("--seed", type=int, default=42)

@@ -64,6 +64,41 @@ class ExportQualityTests(unittest.TestCase):
         self.assertEqual(engine._pipeline.run.call_count, 1)
         self.assertEqual(engine._pipeline.run.call_args.kwargs["pipeline_type"], "1536_cascade")
 
+    def test_1536_refuses_a_reduced_mesh_before_export(self):
+        from runpod.server import GenerationParams, Trellis2Engine
+
+        engine = Trellis2Engine()
+        engine.status = "ready"
+        engine.vram_gb = 95
+        mesh = SimpleNamespace(faces=[], vertices=[], coords=[], voxel_size=1 / 1408, simplify=Mock())
+        engine._pipeline = Mock()
+        engine._pipeline.run.return_value = [mesh]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "mesh.glb"
+            with self.assertRaisesRegex(RuntimeError, "decoded at 1408"):
+                engine.generate_glb(None, GenerationParams(pipeline_type="1536_cascade"), output)
+            self.assertFalse(output.exists())
+        mesh.simplify.assert_not_called()
+
+    def test_lower_resolution_routes_keep_upstream_token_budget_and_sampler(self):
+        from runpod.server import GenerationParams, Trellis2Engine
+
+        for pipeline in ('512', '1024', '1024_cascade'):
+            with self.subTest(pipeline=pipeline), tempfile.TemporaryDirectory() as folder:
+                engine = Trellis2Engine()
+                engine.status, engine.vram_gb = 'ready', 24
+                mesh = SimpleNamespace(vertices=[], faces=[], coords=[], attrs=[], layout={},
+                                       voxel_size=1 / 1024, simplify=Mock())
+                engine._pipeline = Mock()
+                engine._pipeline.run.return_value = [mesh]
+                exporter = Mock()
+                exporter.return_value.export.side_effect = lambda path, **kw: Path(path).write_bytes(b'glb')
+                engine._o_voxel = SimpleNamespace(postprocess=SimpleNamespace(to_glb=exporter))
+                engine.generate_glb(None, GenerationParams(pipeline_type=pipeline), Path(folder) / 'mesh.glb')
+                engine._pipeline.run.assert_called_once_with(
+                    None, seed=42, preprocess_image=True, pipeline_type=pipeline)
+                self.assertNotIn('check_material_support', exporter.call_args.kwargs)
+
     def test_default_worker_runs_upstream_generation_and_export(self):
         from runpod.server import GenerationParams, Trellis2Engine
 
@@ -90,7 +125,7 @@ class ExportQualityTests(unittest.TestCase):
                                 path, on_stage=stages.append)
             self.assertEqual(path.read_bytes(), b"glb")
         engine._pipeline.run.assert_called_once_with(
-            None, seed=42, preprocess_image=True, pipeline_type="1536_cascade"
+            None, seed=42, preprocess_image=True, pipeline_type="1536_cascade", max_num_tokens=sys.maxsize
         )
         engine._pipeline.decode_shape_slat.assert_not_called()
         mesh.simplify.assert_called_once_with(16_777_216)
@@ -99,7 +134,7 @@ class ExportQualityTests(unittest.TestCase):
             coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
             aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
             decimation_target=2_000_000, texture_size=4096,
-            remesh=True, remesh_band=1.0, remesh_project=0.0, verbose=True,
+            remesh=True, remesh_band=1.0, remesh_project=0.0, verbose=True, check_material_support=True,
         )
         self.assertEqual(stages, ["diffusion_inference", "simplifying_mesh",
                                   "baking_textures", "exporting_glb"])

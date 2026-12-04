@@ -58,11 +58,11 @@ Wait for publication before changing the RunPod image reference. A worker starte
 
 The retained runtime matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. CI verifies all 109 retained runtime files against that revision using `tests/upstream_runtime_hashes.json`.
 
-The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. It uses the upstream token-budget default (`49152`) rather than a worker override. Microsoft can reduce cascade resolution when this budget is exceeded; the worker logs the resulting resolution.
+The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. The dedicated 1536 endpoint requests the full grid and checks the decoded voxel size before export. A capacity failure surfaces as a job error. The other pipelines keep their upstream token budgets.
 
-Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples.
+Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples. For 1536 exports the worker also checks sparse interpolation weights at covered samples. A miss retries the displayed surface position, then searches for a decoded voxel center within four voxels. The worker logs the counts and stops export if it cannot find a donor.
 
-Custom material sampling, separate decoded-surface BVHs, texel recovery, opacity reweighting, LayerNorm batching, decoder cache rewrites and local CuMesh corrections have been removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
+The 1536 material-support path uses the decoded field and explicit interpolation support. It does not classify samples by color or apply character-specific masks. The former separate surface BVHs, opacity reweighting, LayerNorm batching and local CuMesh geometry corrections remain removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
 
 ## Memory diagnostics and recovery
 
@@ -83,3 +83,23 @@ improved those marks, but dense UV islands still showed bleeding at coarse mip
 levels. This change addresses the padding stage; it cannot restore missing
 surface samples or guarantee artifact-free textures for all inputs. The provided
 GLB repair/render scripts were not rerun as part of the worker integration.
+
+## Strict 1536 verification
+
+A 1536 request now passes a token ceiling high enough to keep the requested grid
+and rejects a reduced decoded mesh before simplification. Production GPU
+eligibility remains unchanged. The previous c721c14 memory replay decoded at
+1408; its 43.70 GiB live and 64.17 GiB sampled device peaks do not measure full 1536.
+
+`material_support.py` uses the same native neighbor weights and feature reduction
+as FlexGEMM for directly supported material samples. Zero support triggers a
+surface-position interpolation retry and then a decoded voxel within four voxels.
+A valid black sample with support is retained. The nearest fallback is an
+approximation that can cross a material boundary on thin or adjacent surfaces.
+
+The old GLB lacks interpolation weights, so its all-zero covered texels do not
+by themselves prove a sparse lookup miss. After deployment, use the supplied
+same-resolution 1408 control to compare sampling on the same generated field,
+then run the strict 1536 check on the dedicated 96 GB worker. Capture the
+`Material support:` counters, sampled and decoded resolutions, device.csv and
+resulting GLB. Neither GPU validation has been completed for this patch.
