@@ -253,7 +253,7 @@ class Trellis2Engine:
             from .gpu_policy import validate_device
         else:
             from gpu_policy import validate_device
-        validate_device(self.gpu_name, int(self.vram_gb * 1024**3))
+        validate_device(self.gpu_name, int(self.vram_gb * 1024**3), pipeline_type=pipeline_type)
 
     def _run_once(
         self, image: Image.Image, params: GenerationParams, out_path: Path,

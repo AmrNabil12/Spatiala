@@ -1,5 +1,6 @@
-"""Spatiala reconstruction through one RunPod queue and independent S3 delivery."""
+"""Spatiala reconstruction through two pipeline-specific RunPod queues and independent S3 delivery."""
 from __future__ import annotations
+import json
 import logging
 import os
 import shutil
@@ -7,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
-from .config import OUTPUT_DIR, Trellis2Settings, safe_name
+from .config import OUTPUT_DIR, Trellis2Settings, safe_name, resolve_queue
 from .runpod_queue_client import RunpodQueueClient
 from .volume_store import VolumeStore
 
@@ -38,22 +39,23 @@ class Trellis2RemoteReconstructor:
             raise ValueError('Only runpod_queue_s3 transport is supported; migrate the endpoint')
         if any(os.getenv(k) for k in ('TRELLIS2_POD_URL', 'TRELLIS2_API_KEY',
                                       'TRELLIS2_1536_POD_URL', 'TRELLIS2_1536_API_KEY')):
-            log.warning('Legacy GPU endpoint settings are ignored. Configure the single queue endpoint.')
+            log.warning('Legacy GPU endpoint settings are ignored. Configure the two queue endpoint IDs.')
         self._volume = volume_store
         self._http = http_client
 
-    def _queue(self):
+    def _queue(self, pipeline_type=None):
         if self._volume is None:
             self._volume = VolumeStore(self.settings)
-        return RunpodQueueClient(self.settings, self._volume, self._http)
+        return RunpodQueueClient(resolve_queue(self.settings, pipeline_type), self._volume, self._http)
 
     def health(self):
         """Control-plane queue health; never a GPU-worker HTTP request."""
-        return RunpodQueueClient(self.settings, None, self._http)._api('GET', 'health')
+        return RunpodQueueClient(resolve_queue(self.settings), None, self._http)._api('GET', 'health')
 
     def resume(self, receipt_path):
         receipt_path = Path(receipt_path).resolve()
-        queue = self._queue()
+        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+        queue = self._queue(receipt['params']['pipeline_type'])
         info = queue.download(receipt_path, receipt_path.parent / 'mesh.glb')
         return Trellis2Result(name=info['name'], glb_path=receipt_path.parent / 'mesh.glb',
                               input_path=Path(info['input_path']))

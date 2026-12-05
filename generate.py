@@ -27,8 +27,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--backend", choices=["trellis2"], default="trellis2")
     p.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     # TRELLIS.2 RunPod options
-    p.add_argument('--endpoint-id', default=t.endpoint_id, help='single RunPod queue endpoint ID')
-    p.add_argument("--api-key", default=t.api_key, help="queue API key (or set RUNPOD_API_KEY)")
+    p.add_argument('--endpoint-id', default=t.endpoint_id, help='override the pipeline-selected RunPod queue endpoint ID')
+    p.add_argument("--api-key", default=t.api_key, help="override queue API key (otherwise route-specific key or RUNPOD_API_KEY)")
     p.add_argument(
         "--pipeline-type",
         choices=["512", "1024", "1024_cascade", "1536_cascade"],

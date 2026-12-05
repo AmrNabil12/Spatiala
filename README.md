@@ -21,7 +21,7 @@ Fill in `.env` with your Gemini and RunPod credentials. Existing environment var
 # Enhance the image, generate on the 24 GB endpoint, download without Unity.
 python generate.py --no-unity examples/chair.png
 
-# 1536 cascade on the 96 GB endpoint, using the original input for comparison.
+# 1536 cascade on the 48 GB endpoint, using the original input for comparison.
 python generate.py --no-enhance-2d --no-unity --pipeline-type 1536_cascade --decimation-target 2000000 --trellis-texture-size 4096 examples/knight.png
 ```
 
@@ -40,7 +40,7 @@ ghcr.io/amrnabil12/spatiala-trellis2:sha-<full-commit-sha>
 
 Push runtime/application changes to `main`, or run the workflow manually. Build locally from the repository root with `docker build -f runpod/Dockerfile -t spatiala-trellis2 .`.
 
-Use a **96 GB GPU for `1536_cascade`** and a separate **24 GB GPU for other pipelines**. Set `HF_TOKEN` and worker `API_KEY` through RunPod, and attach persistent storage for weights and results. The image includes CUDA 12.8 and Blackwell support. For future builds, keep Container Image on `:latest`, then update `commit_id` to the newly published short hash (7+ characters) or full SHA and save/redeploy. Startup checks the prefix against the pulled image's full revision before loading weights. Use an explicit immutable SHA image tag to select an older artifact. The workflow does not deploy or reconfigure RunPod.
+Use the **48 GB queue for `1536_cascade`** and the **24 GB queue for other pipelines**. Configure `SPATIALA_RUNPOD_ENDPOINT_ID` and `SPATIALA_RUNPOD_1536_ENDPOINT_ID` locally with `RUNPOD_API_KEY` (or route-specific keys). Attach the same persistent network volume to both endpoints. See [two-queue setup](runpod/two-queue-deployment.md). Use a SHA-tagged test image and matching `commit_id`; GitHub Actions does not reconfigure RunPod.
 
 See [worker setup](runpod/README.md) for environment variables and API routes.
 

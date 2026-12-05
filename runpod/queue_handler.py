@@ -8,11 +8,13 @@ import time
 
 if __package__:
     from .device_memory import DeviceMemory
+    from .gpu_policy import validate_cuda
     from .artifact_store import ArtifactStore, publish_json
     from .server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from pipeline.job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
 else:
     from device_memory import DeviceMemory
+    from gpu_policy import validate_cuda
     from artifact_store import ArtifactStore, publish_json
     from server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
@@ -52,7 +54,7 @@ class QueueWorker:
                 try:
                     qualified = {v.strip() for v in os.getenv('SPATIALA_QUALIFIED_PIPELINES', '').split(',') if v.strip()}
                     if params.pipeline_type not in qualified:
-                        raise ValueError('Pipeline is not qualified on the 48 GB queue; run bounded validation first')
+                        raise ValueError('Pipeline is not qualified on this GPU queue; run bounded validation first')
                     source = job / 'input.png'
                     if not source.resolve().is_relative_to(store.root) or source.stat().st_size > 32 * 1024**2:
                         raise ValueError('Invalid staged input path or image exceeds 32 MiB')
@@ -61,7 +63,9 @@ class QueueWorker:
                     image = _decode_uploaded_image(source.read_bytes())
                     if self.engine is None or isinstance(self.engine, Trellis2Engine):
                         import torch
-                        monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda)
+                        policy = validate_cuda(torch, params.pipeline_type)
+                        monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda,
+                                               budget_bytes=policy['budget_bytes'])
                     with monitor if monitor is not None else nullcontext():
                         progress('loading_weights')
                         if self.engine is None:

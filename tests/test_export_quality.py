@@ -96,7 +96,7 @@ class ExportQualityTests(unittest.TestCase):
         for pipeline in ('512', '1024', '1024_cascade'):
             with self.subTest(pipeline=pipeline), tempfile.TemporaryDirectory() as folder:
                 engine = Trellis2Engine()
-                engine.status, engine.gpu_name, engine.vram_gb = 'ready', 'NVIDIA L40', 47.5
+                engine.status, engine.gpu_name, engine.vram_gb = 'ready', 'NVIDIA GeForce RTX 4090', 23.5
                 mesh = SimpleNamespace(vertices=[], faces=[], coords=[], attrs=[], layout={},
                                        voxel_size=1 / 1024, simplify=Mock())
                 engine._pipeline = Mock()

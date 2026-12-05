@@ -20,18 +20,18 @@ also attributes samples to those blocks and the manifest summarizes the sampled 
 ## Validation sequence
 
 1. Build the SHA-tagged branch image, only after CPU CI passes.
-2. Create a test queue with one approved 48 GB GPU (L40 or RTX 6000 Ada),
+2. Create a test queue with one 48 GB-class GPU for 1536_cascade, and a separate 24 GB-class queue for the other pipelines,
    active workers 0, max workers 1, shortest supported idle timeout and the
    persistent network volume mounted at /runpod-volume. Set the actual quota
    bytes, HF token, commit_id, SPATIALA_MEM_PROFILE=1 and explicitly admit the
    pipeline being tested with SPATIALA_QUALIFIED_PIPELINES. Do not treat this
    temporary test configuration as production qualification.
-3. Run 512 then 1024/1024_cascade, then 1536_cascade with knight seed 42, 2M faces,
+3. Run 512 then 1024/1024_cascade on the 24 GB queue, then 1536_cascade on the 48 GB queue with knight seed 42, 2M faces,
    4096 texture, original preprocessing and remeshing. Collect device-memory.json,
    events.jsonl, GLB and completion manifest. Compare decoded resolution, mesh
    topology and material/Unity views with adaptive baseline. Repeat on other
    dense images and cold/warm runs. A successful CPU test does not qualify CUDA.
-4. If OOM or observed use >45 GB: retain diagnostics, identify the block or
+4. If OOM or observed use exceeds the route budget (23 GB standard, 45 GB high, subject to physical capacity): retain diagnostics, identify the block or
    native operator, reduce chunk size only if its workspace dominates, and repeat.
    Do not silently downgrade resolution or disable material fixes. Do not admit
    an unqualified pipeline into production.

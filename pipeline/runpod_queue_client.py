@@ -36,7 +36,9 @@ class RunpodQueueClient:
     def _validate_config(self):
         s = self.settings
         if not re.fullmatch(r'[a-zA-Z0-9_-]{8,64}', s.endpoint_id) or not s.api_key:
-            raise ValueError('Configure SPATIALA_RUNPOD_ENDPOINT_ID and RUNPOD_API_KEY for the queue')
+            endpoint_var = ('SPATIALA_RUNPOD_1536_ENDPOINT_ID' if s.pipeline_type == '1536_cascade'
+                            else 'SPATIALA_RUNPOD_ENDPOINT_ID')
+            raise ValueError(f'Configure {endpoint_var} and a queue API key (RUNPOD_API_KEY or route-specific key)')
 
     def _api(self, method, route, **kwargs):
         self._validate_config()

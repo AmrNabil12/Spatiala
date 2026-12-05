@@ -31,3 +31,14 @@ class DeviceMemoryTests(unittest.TestCase):
                 mark_profile_stage("no_active_monitor")
                 self.assertEqual(report["observed_within_budget"],used<=BUDGET)
                 cuda.set_per_process_memory_fraction.assert_called_once()
+
+    def test_standard_budget_limits_allocator(self):
+        with tempfile.TemporaryDirectory() as root:
+            cuda = Mock()
+            total = 24 * 1024**3
+            cuda.mem_get_info.return_value = (total - 20_000_000_000, total)
+            with DeviceMemory(Path(root) / "device-memory.json", cuda, interval=10,
+                              budget_bytes=23_000_000_000) as monitor:
+                monitor.mark("decode")
+            self.assertEqual(monitor.report["budget_bytes"], 23_000_000_000)
+            self.assertLess(cuda.set_per_process_memory_fraction.call_args.args[0], 1)

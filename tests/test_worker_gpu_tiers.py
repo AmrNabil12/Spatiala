@@ -11,17 +11,25 @@ from runpod.server import GenerationParams, Trellis2Engine, create_app
 class WorkerGpuTierTests(unittest.TestCase):
     def test_nominal_gpu_capacity(self):
         engine = Trellis2Engine()
-        for name in ("NVIDIA L40", "NVIDIA RTX 6000 Ada Generation"):
-            engine.gpu_name, engine.vram_gb = name, 47.5
-            for pipeline_type in ("512", "1024", "1024_cascade", "1536_cascade"):
-                engine.validate_pipeline_gpu(pipeline_type)
+        for name, capacity in (("NVIDIA L40", 47.5), ("NVIDIA RTX 6000 Ada Generation", 47.5)):
+            engine.gpu_name, engine.vram_gb = name, capacity
+            engine.validate_pipeline_gpu("1536_cascade")
+            with self.assertRaisesRegex(ValueError, "24 GB GPU"):
+                engine.validate_pipeline_gpu("512")
+        engine.gpu_name, engine.vram_gb = "NVIDIA GeForce RTX 4090", 23.52
+        for pipeline_type in ("512", "1024", "1024_cascade"):
+            engine.validate_pipeline_gpu(pipeline_type)
         for capacity in (23.52, 31.36, 79.5, 95.5):
             engine.vram_gb = capacity
             with self.assertRaisesRegex(ValueError, "48 GB GPU"):
                 engine.validate_pipeline_gpu("1536_cascade")
-        engine.gpu_name, engine.vram_gb = "unsupported GPU", 47.5
-        with self.assertRaisesRegex(ValueError, "48 GB GPU"):
-            engine.validate_pipeline_gpu("512")
+
+    def test_configured_tier_rejects_mismatched_device(self):
+        from unittest.mock import patch
+        from runpod.gpu_policy import validate_device
+        with patch.dict("os.environ", {"SPATIALA_GPU_TIER": "24"}):
+            with self.assertRaisesRegex(ValueError, "24 GB GPU"):
+                validate_device("NVIDIA L40", 48 * 1024**3)
 
     def test_wrong_gpu_rejected_at_submission_and_before_inference(self):
         engine = Trellis2Engine()
