@@ -49,7 +49,7 @@ class Trellis2RemoteReconstructor:
 
     def health(self):
         """Control-plane queue health; never a GPU-worker HTTP request."""
-        return self._queue()._api('GET', 'health')
+        return RunpodQueueClient(self.settings, None, self._http)._api('GET', 'health')
 
     def resume(self, receipt_path):
         receipt_path = Path(receipt_path).resolve()

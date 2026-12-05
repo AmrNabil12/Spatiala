@@ -2,7 +2,7 @@ name: Build Spatiala RunPod image
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'fix/queue-migration-validation']
     paths:
       - 'trellis2/**'
       - 'o-voxel/**'

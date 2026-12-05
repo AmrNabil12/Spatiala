@@ -33,10 +33,14 @@ class RunpodQueueClient:
         self.settings, self.volume = settings, volume
         self.http = http_client
 
-    def _api(self, method, route, **kwargs):
+    def _validate_config(self):
         s = self.settings
         if not re.fullmatch(r'[a-zA-Z0-9_-]{8,64}', s.endpoint_id) or not s.api_key:
             raise ValueError('Configure SPATIALA_RUNPOD_ENDPOINT_ID and RUNPOD_API_KEY for the queue')
+
+    def _api(self, method, route, **kwargs):
+        self._validate_config()
+        s = self.settings
         address = f'https://api.runpod.ai/v2/{s.endpoint_id}/{route}'
         headers = {'Authorization': 'Bearer ' + s.api_key}
         if self.http is not None:
@@ -49,6 +53,7 @@ class RunpodQueueClient:
         return response.json()
 
     def submit(self, image, params, receipt_path, name, input_path):
+        self._validate_config()
         job_id = uuid.uuid4().hex
         sha = sha256_file(image)
         fp = fingerprint(sha, params)
@@ -109,7 +114,7 @@ class RunpodQueueClient:
                     raise
                 if error.response.status_code != 404 and error.response.status_code < 500:
                     raise
-                status = 'UNKNOWN'
+                status = 'UNKNOWN' if error.response.status_code == 404 else 'UNREACHABLE'
             except httpx.TransportError:
                 status = 'UNREACHABLE'
             progress = self.volume.json(f"queue-jobs/{receipt['client_job_id']}/status.json")
@@ -124,6 +129,8 @@ class RunpodQueueClient:
                 if time.monotonic() - terminal_since > min(60, self.settings.timeout_seconds):
                     raise RuntimeError(f'Queue job is {status} without a valid durable completion. '
                                        'Keep the receipt; do not regenerate to retry a download.')
+            else:
+                terminal_since = None
             if time.monotonic() >= deadline:
                 raise TimeoutError('Queue wait timed out; the job was not cancelled. Resume using the receipt.')
             time.sleep(max(.05, min(self.settings.poll_interval, 30)))

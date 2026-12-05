@@ -23,8 +23,9 @@ class ExportQualityTests(unittest.TestCase):
         factory = SimpleNamespace(from_pretrained=Mock(return_value=pipeline))
         torch_stub = SimpleNamespace(cuda=SimpleNamespace(
             is_available=lambda: True,
+            device_count=lambda: 1,
             get_device_properties=lambda device: SimpleNamespace(
-                name="96 GB test GPU", total_memory=96 * 1024**3,
+                name="NVIDIA L40", total_memory=48 * 1024**3,
             ),
         ))
         modules = {
@@ -54,7 +55,7 @@ class ExportQualityTests(unittest.TestCase):
 
         engine = Trellis2Engine()
         engine.status = "ready"
-        engine.vram_gb = 95.5
+        engine.gpu_name, engine.vram_gb = 'NVIDIA L40', 47.5
         engine._pipeline = SimpleNamespace(run=Mock(side_effect=RuntimeError("CUDA out of memory")))
         with tempfile.TemporaryDirectory() as folder:
             destination = Path(folder) / "mesh.glb"
@@ -69,7 +70,7 @@ class ExportQualityTests(unittest.TestCase):
 
         engine = Trellis2Engine()
         engine.status = "ready"
-        engine.vram_gb = 95
+        engine.gpu_name, engine.vram_gb = 'NVIDIA L40', 47.5
         mesh = SimpleNamespace(faces=[], vertices=[], coords=[], attrs=[], layout={},
                                voxel_size=1 / 1408, simplify=Mock())
         engine._pipeline = Mock()
@@ -95,7 +96,7 @@ class ExportQualityTests(unittest.TestCase):
         for pipeline in ('512', '1024', '1024_cascade'):
             with self.subTest(pipeline=pipeline), tempfile.TemporaryDirectory() as folder:
                 engine = Trellis2Engine()
-                engine.status, engine.vram_gb = 'ready', 24
+                engine.status, engine.gpu_name, engine.vram_gb = 'ready', 'NVIDIA L40', 47.5
                 mesh = SimpleNamespace(vertices=[], faces=[], coords=[], attrs=[], layout={},
                                        voxel_size=1 / 1024, simplify=Mock())
                 engine._pipeline = Mock()
