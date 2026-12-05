@@ -328,6 +328,11 @@ class MemoryProbe:
             self.hook(cleanup, module, "forward." + name)
         for i, block in enumerate(getattr(p.models.get("shape_slat_flow_model_1024"), "blocks", ())):
             self.hook(cleanup, block, "block." + str(i))
+        for decoder_name in ("shape_slat_decoder", "tex_slat_decoder"):
+            decoder = p.models.get(decoder_name)
+            for i, stage in enumerate(getattr(decoder, "blocks", ())):
+                for j, block in enumerate(stage):
+                    self.hook(cleanup, block, f"decoder.{decoder_name}.{i}.{j}.{type(block).__name__}")
         # DINOv3 invokes individual layers directly, bypassing model.forward.
         if hasattr(self.models["image_cond_model"], "layer"):
             self.hook(cleanup, self.models["image_cond_model"].layer[0], "forward.dino_layer0")

@@ -1,0 +1,77 @@
+"""Device-wide sampled budget evidence; allocator cap is not a native-allocation guarantee."""
+import json
+import os
+from pathlib import Path
+import threading
+import time
+
+BUDGET = 45_000_000_000
+MARGIN = 1024**3
+
+class DeviceMemory:
+    def __init__(self, path, cuda, interval=0.05):
+        self.path = Path(path)
+        self.cuda = cuda
+        self.interval = interval
+        self.stop = threading.Event()
+        self.lock = threading.Lock()
+        self.stage = "initializing"
+        self.peaks = {}
+        self.samples = 0
+        self.error = None
+        self.thread = None
+
+    def sample(self):
+        with self.lock:
+            free, total = self.cuda.mem_get_info(0)
+            used = total - free
+            self.samples += 1
+            self.peaks[self.stage] = max(used, self.peaks.get(self.stage, 0))
+
+    def mark(self, stage):
+        self.sample()
+        with self.lock:
+            self.stage = stage
+        self.sample()
+
+    def loop(self):
+        while not self.stop.wait(self.interval):
+            try:
+                self.sample()
+            except Exception as exc:
+                self.error = str(exc)
+                return
+
+    def __enter__(self):
+        self.sample()
+        _, total = self.cuda.mem_get_info(0)
+        # Limit the PyTorch allocator; leave a native CUDA workspace margin.
+        self.cuda.set_per_process_memory_fraction(min(1.0, (BUDGET - MARGIN) / total), 0)
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        if self.thread is not None:
+            self.thread.join()
+        try:
+            self.sample()
+        except Exception as error:
+            self.error = str(error)
+        peak = max(self.peaks.values(), default=0)
+        report = {"budget_bytes": BUDGET, "allocator_margin_bytes": MARGIN,
+                  "sample_interval_seconds": self.interval, "sample_count": self.samples,
+                  "peak_device_used_bytes": peak, "stage_peaks_bytes": self.peaks,
+                  "measurement_error": self.error, "generation_failed": exc_type is not None,
+                  "observed_within_budget": self.samples > 0 and not self.error and peak <= BUDGET,
+                  "limitations": "Device-wide samples can miss short native allocation peaks; allocator cap only covers PyTorch."}
+        temporary = self.path.with_suffix(".tmp")
+        with temporary.open("w") as stream:
+            json.dump(report, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, self.path)
+        if exc_type is None and not report["observed_within_budget"]:
+            raise RuntimeError("Device memory budget exceeded or sampling failed; no completion manifest published")
+        return False

@@ -1,15 +1,18 @@
 """Synchronous RunPod queue handler. No HTTP serving or artifact download in the GPU lifecycle."""
 import json
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import threading
 import time
 
 if __package__:
+    from .device_memory import DeviceMemory
     from .artifact_store import ArtifactStore, publish_json
     from .server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from pipeline.job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
 else:
+    from device_memory import DeviceMemory
     from artifact_store import ArtifactStore, publish_json
     from server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
@@ -38,7 +41,10 @@ class QueueWorker:
             store.headroom()
             with store.claim(job_id, fp, event.get('id')) as (attempt, directory):
                 job = store.job(job_id)
+                monitor = None
                 def progress(stage):
+                    if monitor is not None:
+                        monitor.mark(stage)
                     publish_json(job / 'status.json', {'schema_version': SCHEMA_VERSION,
                         'job_id': job_id, 'attempt_id': attempt, 'request_fingerprint': fp,
                         'status': 'IN_PROGRESS', 'stage': stage, 'time': time.time()})
@@ -53,18 +59,22 @@ class QueueWorker:
                     if sha256_file(source) != body['input_sha256']:
                         raise ValueError('Staged input checksum mismatch')
                     image = _decode_uploaded_image(source.read_bytes())
-                    progress('loading_weights')
-                    if self.engine is None:
-                        self.engine = Trellis2Engine()
-                    engine = self.engine
-                    if engine.status != 'ready':
-                        engine._load_worker()  # Synchronous: platform owns the whole execution.
-                    if engine.status != 'ready':
-                        raise RuntimeError('Model initialization failed: ' + str(engine.error))
-                    metadata = {}
-                    engine.generate_glb(image, params, directory / 'generation.tmp.glb',
-                                        on_stage=progress, profile_dir=directory,
-                                        on_metadata=metadata.update)
+                    if self.engine is None or isinstance(self.engine, Trellis2Engine):
+                        import torch
+                        monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda)
+                    with monitor if monitor is not None else nullcontext():
+                        progress('loading_weights')
+                        if self.engine is None:
+                            self.engine = Trellis2Engine()
+                        engine = self.engine
+                        if engine.status != 'ready':
+                            engine._load_worker()  # Synchronous: platform owns the whole execution.
+                        if engine.status != 'ready':
+                            raise RuntimeError('Model initialization failed: ' + str(engine.error))
+                        metadata = {}
+                        engine.generate_glb(image, params, directory / 'generation.tmp.glb',
+                                            on_stage=progress, profile_dir=directory,
+                                            on_metadata=metadata.update)
                     artifact = store.publish_glb(job_id, attempt, directory / 'generation.tmp.glb')
                     profiles = sorted(directory.glob('profile-*'))
                     result = {'schema_version': SCHEMA_VERSION, 'status': 'completed',
