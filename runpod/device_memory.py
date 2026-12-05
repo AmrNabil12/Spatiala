@@ -1,5 +1,6 @@
 """Device-wide sampled budget evidence; allocator cap is not a native-allocation guarantee."""
 import json
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import threading
@@ -7,6 +8,14 @@ import time
 
 BUDGET = 45_000_000_000
 MARGIN = 1024**3
+_ACTIVE = ContextVar("spatiala_device_memory", default=None)
+
+def mark_profile_stage(stage):
+    """The inference-thread profiler supplies fine-grained decoder stage names."""
+    monitor = _ACTIVE.get()
+    if monitor is not None:
+        monitor.mark(stage)
+
 
 class DeviceMemory:
     def __init__(self, path, cuda, interval=0.05):
@@ -20,6 +29,8 @@ class DeviceMemory:
         self.samples = 0
         self.error = None
         self.thread = None
+        self.token = None
+        self.report = None
 
     def sample(self):
         with self.lock:
@@ -49,9 +60,12 @@ class DeviceMemory:
         self.cuda.set_per_process_memory_fraction(min(1.0, (BUDGET - MARGIN) / total), 0)
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
+        self.token = _ACTIVE.set(self)
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        if self.token is not None:
+            _ACTIVE.reset(self.token)
         self.stop.set()
         if self.thread is not None:
             self.thread.join()
@@ -63,9 +77,11 @@ class DeviceMemory:
         report = {"budget_bytes": BUDGET, "allocator_margin_bytes": MARGIN,
                   "sample_interval_seconds": self.interval, "sample_count": self.samples,
                   "peak_device_used_bytes": peak, "stage_peaks_bytes": self.peaks,
+                  "peak_stage": max(self.peaks, key=self.peaks.get) if self.peaks else None,
                   "measurement_error": self.error, "generation_failed": exc_type is not None,
                   "observed_within_budget": self.samples > 0 and not self.error and peak <= BUDGET,
                   "limitations": "Device-wide samples can miss short native allocation peaks; allocator cap only covers PyTorch."}
+        self.report = report
         temporary = self.path.with_suffix(".tmp")
         with temporary.open("w") as stream:
             json.dump(report, stream, indent=2)

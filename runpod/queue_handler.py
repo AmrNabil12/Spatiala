@@ -85,6 +85,15 @@ class QueueWorker:
                         'artifact': artifact, 'profile_prefix':
                             profiles[-1].relative_to(store.root).as_posix() + '/' if profiles else None,
                         'seconds': time.monotonic() - started}
+                    if monitor is not None:
+                        report = monitor.report
+                        result['device_memory'] = {
+                            'key': (directory / 'device-memory.json').relative_to(store.root).as_posix(),
+                            'peak_device_used_bytes': report['peak_device_used_bytes'],
+                            'budget_bytes': report['budget_bytes'],
+                            'peak_stage': report['peak_stage'],
+                            'sample_count': report['sample_count'],
+                        }
                     # Commit point: all artifacts/profiles and engine cleanup finished first.
                     publish_json(job / 'manifest.json', result)
                     return result

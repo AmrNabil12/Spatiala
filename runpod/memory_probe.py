@@ -21,6 +21,11 @@ from unittest.mock import patch
 
 from PIL import Image
 
+if __package__:
+    from .device_memory import mark_profile_stage
+else:
+    from device_memory import mark_profile_stage
+
 log = logging.getLogger(__name__)
 
 
@@ -114,6 +119,7 @@ class MemoryProbe:
         # CUDA has one pair of peak counters per device. Transfer the old peak before
         # resetting, then fold every completed child back into its parent.
         self.cuda.synchronize()
+        mark_profile_stage(name)
         stats = self.stats()
         if self.stack:
             self.merge(self.stack[-1], stats)
@@ -140,6 +146,7 @@ class MemoryProbe:
         self.event("exit", stage=frame["name"], step=self.step, failed=failed, mem=stats,
                    elapsed=time.monotonic() - frame["start"], output=output,
                    residency=self.residency() if frame["detailed"] else None)
+        mark_profile_stage(self.stack[-1]["name"] if self.stack else "post_generation_cleanup")
 
     def dump(self, error):
         if self.failure is not None or not self.is_oom(error):

@@ -1,8 +1,8 @@
 # 48 GB queue qualification
 
 The runtime applies inference-only row chunking for ConvNeXt MLP/residual and the
-decoder output head, chunked residual normalization, selective FlexGEMM neighbor
-cache eviction, CPU mesh offload during texture decode, and two-pass weighted
+decoder output head, chunked/fused residual normalization and SiLU, selective FlexGEMM neighbor
+cache eviction at the old scale's final convolution, CPU mesh offload during texture decode, and two-pass weighted
 geometry conversion. The vendored upstream sources remain pinned. Training and
 unweighted mesh conversion keep the stock path. No token budget, subdivision
 threshold, split rule, sampler, material recovery or UV padding changes.
@@ -14,7 +14,8 @@ device-memory.json is stored in the attempt even on failure. The allocator cap
 is 45,000,000,000 bytes minus 1 GiB for native allocations. Neither a sampled
 peak nor the allocator cap proves an absolute device-wide ceiling; transient
 native allocations may escape sampling. An observed overrun prevents manifest
-publication. Detailed SPATIALA_MEM_PROFILE=1 traces include decoder blocks.
+publication. Detailed SPATIALA_MEM_PROFILE=1 traces include decoder blocks; the device-memory report
+also attributes samples to those blocks and the manifest summarizes the sampled peak.
 
 ## Validation sequence
 

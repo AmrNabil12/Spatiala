@@ -32,6 +32,7 @@ class DecoderMemoryTests(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
                 torch.testing.assert_close(chunk_rows(h, lambda v: (seen.append(len(v)) or v * 2)), h*2)
                 self.assertLessEqual(max(seen),8)
+                torch.testing.assert_close(chunk_rows(h, lambda v: F.silu(norm(v))), F.silu(norm(h)), rtol=2e-3, atol=2e-3)
                 self.assertEqual(chunk_rows(h[:0], lambda v:v).shape, (0,32))
 
     def test_cache_eviction_preserves_subdivision(self):

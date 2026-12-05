@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
-from runpod.device_memory import DeviceMemory, BUDGET
+from runpod.device_memory import DeviceMemory, BUDGET, mark_profile_stage
 
 class DeviceMemoryTests(unittest.TestCase):
     def test_budget_evidence_and_rejection(self):
@@ -16,6 +16,7 @@ class DeviceMemoryTests(unittest.TestCase):
                 def run():
                     with DeviceMemory(path,cuda,interval=10) as monitor:
                         monitor.mark("decode")
+                        mark_profile_stage("decoder.shape.3.2")
                 if used>BUDGET:
                     with self.assertRaisesRegex(RuntimeError,"budget"):
                         run()
@@ -24,5 +25,9 @@ class DeviceMemoryTests(unittest.TestCase):
                 report = json.loads(path.read_text())
                 self.assertEqual(report["peak_device_used_bytes"],used)
                 self.assertEqual(report["stage_peaks_bytes"]["decode"],used)
+                self.assertEqual(report["stage_peaks_bytes"]["decoder.shape.3.2"],used)
+                self.assertEqual(report["peak_stage"],"initializing")
+                self.assertIsNotNone(report["peak_stage"])
+                mark_profile_stage("no_active_monitor")
                 self.assertEqual(report["observed_within_budget"],used<=BUDGET)
                 cuda.set_per_process_memory_fraction.assert_called_once()

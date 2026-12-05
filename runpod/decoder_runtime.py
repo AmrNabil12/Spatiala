@@ -18,14 +18,40 @@ def patch_decoder(source):
         h = h.replace(self.norm(h.feats))
         h = h.replace(self.mlp(h.feats))
         return h + x""")
-    # Chunk the normalization in every inference residual block, without changing training.
+    # Fuse row-local normalization and SiLU to avoid a full-size intermediate.
     for attr in ("norm1", "norm2"):
-        old = f"h = x.replace(self.{attr}(x.feats))" if attr == "norm1" else f"h = h.replace(self.{attr}(h.feats))"
         obj = "x" if attr == "norm1" else "h"
-        new = f"h = {obj}.replace(_dm.chunk_rows({obj}.feats, self.{attr}) if _dm.enabled(self) else self.{attr}({obj}.feats))"
+        old = f"        h = {obj}.replace(self.{attr}({obj}.feats))\n        h = h.replace(F.silu(h.feats))"
+        new = f"""        if _dm.enabled(self):
+            h = {obj}.replace(_dm.chunk_rows({obj}.feats, lambda part: F.silu(self.{attr}(part))))
+        else:
+            h = {obj}.replace(self.{attr}({obj}.feats))
+            h = h.replace(F.silu(h.feats))"""
         if old not in source:
-            raise ValueError("Missing residual normalization anchor")
+            raise ValueError("Missing residual normalization/activation anchor")
         source = source.replace(old, new)
+    # Release the old-scale map after its LAST convolution, not before a
+    # convolution that would rebuild it. Keep the new-scale map for later blocks.
+    source = replace_once(source, "        h = self.conv1(h)\n        subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None", """        h = self.conv1(h)
+        if _dm.enabled(self):
+            _dm.evict_neighbors(h)
+            _dm.release_cache(h)
+        subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None""")
+    source = replace_once(source, "        if self.resample_mode == 'spatial2channel':\n            h = self.conv1(h)\n        h = self._updown(h, subdiv)", """        if self.resample_mode == 'spatial2channel':
+            h = self.conv1(h)
+        if self.upsample and _dm.enabled(self):
+            _dm.evict_neighbors(h)
+            _dm.release_cache(h)
+        h = self._updown(h, subdiv)""")
+    # Nearest-neighbor upsample performs both convolutions at the new scale.
+    nearest_start = source.index("class SparseResBlockUpsample3d(nn.Module):")
+    nearest_end = source.index("class SparseResBlockS2C3d(nn.Module):")
+    nearest = source[nearest_start:nearest_end]
+    nearest = replace_once(nearest, "        subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None", """        if _dm.enabled(self):
+            _dm.evict_neighbors(h)
+            _dm.release_cache(h)
+        subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None""")
+    source = source[:nearest_start] + nearest + source[nearest_end:]
     # Scope cache eviction and head changes to the decoder; leave encoder forward intact.
     before, decoder = source.split("class SparseUnetVaeDecoder(nn.Module):", 1)
     decoder = replace_once(decoder, """                else:
@@ -34,20 +60,17 @@ def patch_decoder(source):
         h = h.replace(F.layer_norm(h.feats, h.feats.shape[-1:]))
         h = self.output_layer(h)""", """                else:
                     h = block(h)
-            if _dm.enabled(self):
-                _dm.evict_neighbors(h, all_scales=True)
-                _dm.release_cache(h)
         if _dm.enabled(self):
+            _dm.evict_neighbors(h, all_scales=True)
+            _dm.evict_neighbors(x, all_scales=True)
+            for sub in subs:
+                _dm.evict_neighbors(sub, all_scales=True)
+            _dm.release_cache(h)
             h = h.replace(_dm.decoder_head(h.feats, x.dtype, self.output_layer))
         else:
             h = h.type(x.dtype)
             h = h.replace(F.layer_norm(h.feats, h.feats.shape[-1:]))
             h = self.output_layer(h)""")
-    # On a scale transition, the old cache may be retained by the latent or subdivision tensor.
-    decoder = replace_once(decoder, "                if i < len(self.blocks) - 1 and j == len(res) - 1:\n                    if self.pred_subdiv:", """                if i < len(self.blocks) - 1 and j == len(res) - 1:
-                    if _dm.enabled(self):
-                        _dm.evict_neighbors(h, all_scales=True)
-                    if self.pred_subdiv:""")
     # Upsample-only cascade call also leaves maps in the latent's shared cache.
     decoder = replace_once(decoder, "            if i == upsample_times:\n                return h.coords", """            if i == upsample_times:
                 if _dm.enabled(self):
