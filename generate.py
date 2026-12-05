@@ -22,12 +22,13 @@ from pipeline.unity import open_in_unity
 def parse_args() -> argparse.Namespace:
     t = Trellis2Settings()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("images", nargs="+", type=Path, help="one or more input images")
+    p.add_argument("images", nargs="*", type=Path, help="one or more input images")
+    p.add_argument('--resume-job', type=Path, help='resume a saved job-receipt.json without resubmitting')
     p.add_argument("--backend", choices=["trellis2"], default="trellis2")
     p.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     # TRELLIS.2 RunPod options
-    p.add_argument("--pod-url", default=t.pod_url, help="RunPod TRELLIS.2 URL (or set TRELLIS2_POD_URL)")
-    p.add_argument("--api-key", default=t.api_key, help="RunPod API key (or set TRELLIS2_API_KEY)")
+    p.add_argument('--endpoint-id', default=t.endpoint_id, help='single RunPod queue endpoint ID')
+    p.add_argument("--api-key", default=t.api_key, help="queue API key (or set RUNPOD_API_KEY)")
     p.add_argument(
         "--pipeline-type",
         choices=["512", "1024", "1024_cascade", "1536_cascade"],
@@ -46,7 +47,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-unity", action="store_true", help="generate only, don't open Unity or gesture watcher")
     p.add_argument("--no-gestures", action="store_true", help="open Unity without starting hand_gesture_bridge.py")
     p.add_argument("--no-preview", action="store_true", help="run hand_gesture_bridge.py without webcam preview window")
-    return p.parse_args()
+    args = p.parse_args()
+    if bool(args.images) == bool(args.resume_job):
+        p.error('Provide input images OR --resume-job, not both')
+    return args
 
 
 def main() -> int:
@@ -63,7 +67,7 @@ def main() -> int:
     from pipeline.trellis2_client import Trellis2RemoteReconstructor
 
     settings = Trellis2Settings(
-        pod_url=args.pod_url,
+        endpoint_id=args.endpoint_id,
         api_key=args.api_key,
         pipeline_type=args.pipeline_type,
         seed=args.seed,
@@ -74,7 +78,9 @@ def main() -> int:
         gemini_model=args.gemini_model,
         timeout_seconds=args.timeout,
     )
-    results = Trellis2RemoteReconstructor(settings).reconstruct_many(args.images, args.output_dir)
+    reconstructor = Trellis2RemoteReconstructor(settings)
+    results = ([reconstructor.resume(args.resume_job)] if args.resume_job else
+               reconstructor.reconstruct_many(args.images, args.output_dir))
 
     for r in results:
         logging.info("  %-20s %s", r.name, r.glb_path)

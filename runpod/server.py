@@ -38,10 +38,10 @@ _IDEMPOTENCY_KEY_RE = re.compile(r"^[0-9a-f]{32}$")
 PipelineType = Literal["512", "1024", "1024_cascade", "1536_cascade"]
 DEFAULT_MODEL_ID = "microsoft/TRELLIS.2-4B"
 MAX_RETAINED_JOBS = int(os.environ.get("MAX_RETAINED_JOBS", "20"))
-MIN_96GB_USABLE_GIB = 89.0
 
 class GenerationParams(BaseModel):
     """Validated parameters for TRELLIS.2 generation and GLB post-processing."""
+    model_config = {'extra': 'forbid'}
 
     pipeline_type: PipelineType = "1024_cascade"
     seed: int = 42
@@ -178,6 +178,11 @@ class Trellis2Engine:
 
             self._torch = torch
             self._o_voxel = o_voxel
+            if __package__:
+                from .gpu_policy import validate_cuda
+            else:
+                from gpu_policy import validate_cuda
+            validate_cuda(torch)  # Fail before downloading or moving any model weights.
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA GPU is not available inside the container.")
             properties = torch.cuda.get_device_properties(0)
@@ -244,15 +249,16 @@ class Trellis2Engine:
     def validate_pipeline_gpu(self, pipeline_type: str) -> None:
         if self.vram_gb is None:
             return
-        capacity = 96 if pipeline_type == "1536_cascade" else 24
-        minimum = MIN_96GB_USABLE_GIB if capacity == 96 else capacity - 1
-        if not minimum <= self.vram_gb <= capacity + 0.5:
-            raise ValueError(f"{pipeline_type} requires a {capacity} GB GPU. "
-                             f"This worker reports {self.vram_gb:.2f} GiB. Use the {capacity} GB endpoint.")
+        if __package__:
+            from .gpu_policy import validate_device
+        else:
+            from gpu_policy import validate_device
+        validate_device(self.gpu_name, int(self.vram_gb * 1024**3))
 
     def _run_once(
         self, image: Image.Image, params: GenerationParams, out_path: Path,
         pipeline_type: str, on_stage: Callable[[str], None] | None = None, probe=None,
+        on_metadata=None,
     ) -> Path:
         def emit(stage: str) -> None:
             if on_stage is not None:
@@ -275,6 +281,8 @@ class Trellis2Engine:
             )[0]
             log.info("Decoded resolution %d, vertices=%d faces=%d material_voxels=%d",
                      round(1 / mesh.voxel_size), len(mesh.vertices), len(mesh.faces), len(mesh.coords))
+            if on_metadata is not None:
+                on_metadata({'decoded_resolution': round(1 / mesh.voxel_size)})
             emit("simplifying_mesh")
             # Microsoft example.py applies this face limit before GLB export.
             call("simplifying_mesh", mesh.simplify, 16_777_216)
@@ -299,6 +307,7 @@ class Trellis2Engine:
     def generate_glb(
         self, image: Image.Image, params: GenerationParams, out_path: Path,
         on_stage: Callable[[str], None] | None = None,
+        profile_dir: Path | None = None, on_metadata=None,
     ) -> Path:
         stage = "initializing"
         def update(name):
@@ -319,13 +328,14 @@ class Trellis2Engine:
                 else:  # Docker runs uvicorn server:app in /app
                     from memory_probe import profile_job
                 # Sync /generate deletes its temporary GLB directory at request exit.
-                parent = out_path.parent
-                if not _JOB_ID_RE.fullmatch(parent.name):
+                parent = profile_dir or out_path.parent
+                if profile_dir is None and not _JOB_ID_RE.fullmatch(parent.name):
                     parent = _default_jobs_dir() / "profiles"
-                session = profile_job(self, parent, params, _is_oom_like)
+                session = profile_job(self, parent, params, _is_oom_like, honor_env=profile_dir is None)
             with session as probe:
                 try:
-                    output = self._run_once(image, params, out_path, params.pipeline_type, update, probe)
+                    output = self._run_once(image, params, out_path, params.pipeline_type, update, probe,
+                                            **({'on_metadata': on_metadata} if on_metadata else {}))
                     self._release_vram()
                     return output
                 except Exception as exc:
@@ -879,4 +889,4 @@ def create_app(
     return fastapi_app
 
 
-app = create_app()
+app = create_app(autoload=False)  # Queue imports must never initiate a second model load.

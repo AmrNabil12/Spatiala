@@ -1,6 +1,8 @@
 # Local RunPod client, Unity integration, and gesture control.
 Pillow
 httpx
+boto3==1.40.76
+botocore==1.40.76
 numpy
 opencv-python
 mediapipe

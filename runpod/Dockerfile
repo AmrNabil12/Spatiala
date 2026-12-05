@@ -113,6 +113,9 @@ COPY --link o-voxel/o_voxel/ /usr/local/lib/python3.10/dist-packages/o_voxel/
 COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 
 WORKDIR /app
+RUN pip install --no-cache-dir runpod==1.12.0
+COPY --link pipeline/job_protocol.py /app/
+COPY --link runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py /app/
 COPY --link runpod/mesh_workspace.py /app/
 RUN python /app/mesh_workspace.py /usr/local/lib/python3.10/dist-packages/o_voxel/convert/flexible_dual_grid.py
 # The FP32 input cast has reached its last use before the output cast in LayerNorm32.
@@ -141,9 +144,7 @@ ENV SPATIALA_REVISION=${SPATIALA_REVISION} \
     FLEX_GEMM_AUTOSAVE_AUTOTUNE_CACHE=1 \
     HF_HUB_ENABLE_HF_TRANSFER=1 \
     TRELLIS2_MODEL_ID=microsoft/TRELLIS.2-4B \
-    PORT=8000 \
-    PORT_HEALTH=8000
+    SPATIALA_WORKER_MODE=queue
 
-EXPOSE 8000
 
 CMD ["/app/start.sh"]

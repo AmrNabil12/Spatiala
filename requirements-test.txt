@@ -1,6 +1,8 @@
 # CPU-only API/client tests. CUDA inference is tested on RunPod.
 Pillow
 httpx
+boto3==1.40.76
+botocore==1.40.76
 numpy
 # CI installs the CPU wheel explicitly before resolving these requirements.
 torch>=2.6,<2.8

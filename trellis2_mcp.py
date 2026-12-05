@@ -20,9 +20,9 @@ mcp = FastMCP("trellis2")
 
 
 @mcp.tool()
-def trellis2_health(pod_url: str = "") -> str:
+def trellis2_health(endpoint_id: str = "") -> str:
     """Check health and readiness of the remote RunPod TRELLIS.2 server."""
-    client = Trellis2RemoteReconstructor(Trellis2Settings(pod_url=pod_url))
+    client = Trellis2RemoteReconstructor(Trellis2Settings(endpoint_id=endpoint_id or Trellis2Settings().endpoint_id))
     return json.dumps(client.health(), indent=2)
 
 
@@ -30,7 +30,7 @@ def trellis2_health(pod_url: str = "") -> str:
 def trellis2_generate(
     image_paths: list[str],
     output_dir: str = str(OUTPUT_DIR),
-    pod_url: str = "",
+    endpoint_id: str = "",
     pipeline_type: str = "1024_cascade",
     seed: int = 42,
     decimation_target: int = 300000,
@@ -44,7 +44,7 @@ def trellis2_generate(
     pass it to pipeline.unity.open_in_unity() to view and control it in Unity.
     """
     settings = Trellis2Settings(
-        pod_url=pod_url,
+        endpoint_id=endpoint_id or Trellis2Settings().endpoint_id,
         pipeline_type=pipeline_type,
         seed=seed,
         decimation_target=decimation_target,

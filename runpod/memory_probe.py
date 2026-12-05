@@ -365,8 +365,8 @@ class MemoryProbe:
 
 
 @contextlib.contextmanager
-def profile_job(engine, parent, params, is_oom):
-    directory = Path(os.getenv("SPATIALA_MEM_DIR", str(parent))) / ("profile-" + uuid.uuid4().hex)
+def profile_job(engine, parent, params, is_oom, honor_env=True):
+    directory = Path(os.getenv("SPATIALA_MEM_DIR", str(parent)) if honor_env else parent) / ("profile-" + uuid.uuid4().hex)
     directory.mkdir(parents=True)
     probe = MemoryProbe(engine, directory, is_oom)
     with contextlib.ExitStack() as cleanup:

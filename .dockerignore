@@ -4,6 +4,8 @@
 !trellis2/**
 !o-voxel/
 !o-voxel/**
+!pipeline/
+!pipeline/job_protocol.py
 !runpod/
 !runpod/**
 !LICENSE

@@ -24,8 +24,12 @@ def safe_name(text: str) -> str:
 class Trellis2Settings:
     """Tunable parameters for remote TRELLIS.2 generation on RunPod."""
 
-    pod_url: str = ""               # defaults to TRELLIS2_POD_URL env var
-    api_key: str | None = None      # defaults to TRELLIS2_API_KEY env var
+    endpoint_id: str = field(default_factory=lambda: os.getenv('SPATIALA_RUNPOD_ENDPOINT_ID', ''))
+    api_key: str | None = field(default_factory=lambda: os.getenv('RUNPOD_API_KEY'))
+    s3_profile: str = field(default_factory=lambda: os.getenv('SPATIALA_S3_PROFILE', 'runpod'))
+    s3_bucket: str = field(default_factory=lambda: os.getenv('SPATIALA_S3_BUCKET', 'gc15c7eo5n'))
+    s3_region: str = field(default_factory=lambda: os.getenv('SPATIALA_S3_REGION', 'eu-ro-1'))
+    s3_endpoint: str = field(default_factory=lambda: os.getenv('SPATIALA_S3_ENDPOINT', 'https://s3api-eu-ro-1.runpod.io'))
     pipeline_type: str = "1024_cascade"
     seed: int = 42
     decimation_target: int = 300_000
@@ -39,4 +43,4 @@ class Trellis2Settings:
     gemini_api_key: str | None = None
     gemini_model: str = field(default_factory=lambda: os.environ.get("GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1"))
     poll_interval: float = 5.0
-    timeout_seconds: float = 1200.0
+    timeout_seconds: float = 3600.0
