@@ -11,7 +11,6 @@ import os
 import re
 import secrets
 import shutil
-import sys
 import tempfile
 import threading
 import time
@@ -269,18 +268,13 @@ class Trellis2Engine:
         try:
             emit("diffusion_inference")
             log.info("TRELLIS.2 inference pipeline=%s seed=%d", pipeline_type, params.seed)
-            # A 1536 request on the dedicated endpoint must sample its requested grid.
-            cascade_args = {"max_num_tokens": sys.maxsize} if pipeline_type == "1536_cascade" else {}
-            if cascade_args:
-                log.info("Strict 1536 request: token-based resolution reduction disabled")
+            # Keep upstream's adaptive token budget; log the actual decoded grid below.
             mesh = call("pipeline.run", self._pipeline.run,
                 image, seed=params.seed, preprocess_image=params.preprocess_image,
-                pipeline_type=pipeline_type, **cascade_args,
+                pipeline_type=pipeline_type,
             )[0]
             log.info("Decoded resolution %d, vertices=%d faces=%d material_voxels=%d",
                      round(1 / mesh.voxel_size), len(mesh.vertices), len(mesh.faces), len(mesh.coords))
-            if pipeline_type == "1536_cascade" and round(1 / mesh.voxel_size) != 1536:
-                raise RuntimeError(f"1536 cascade decoded at {round(1 / mesh.voxel_size)}; export stopped")
             emit("simplifying_mesh")
             # Microsoft example.py applies this face limit before GLB export.
             call("simplifying_mesh", mesh.simplify, 16_777_216)

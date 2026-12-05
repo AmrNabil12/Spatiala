@@ -58,15 +58,15 @@ Wait for publication before changing the RunPod image reference. A worker starte
 
 The retained runtime matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. CI verifies all 109 retained runtime files against that revision using `tests/upstream_runtime_hashes.json`.
 
-The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. The dedicated 1536 endpoint requests the full grid and checks the decoded voxel size before export. A capacity failure surfaces as a job error. The other pipelines keep their upstream token budgets.
+The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. All routes retain the upstream adaptive token budget. A 1536 cascade request may decode at 1536, 1408 or a lower upstream-selected grid; the actual decoded resolution is logged. The 1536 route still requires a 96 GB GPU and enables material recovery regardless of the decoded grid.
 
-Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples. For 1536 exports the worker also checks sparse interpolation weights at covered samples. A miss retries the displayed surface position, then searches for a decoded voxel center within four voxels. For residual misses the worker streams the decoded voxel centers in tiles and takes the closest donor to either surface position. The log records their count, the maximum extrapolation distance in voxel units and examples of selected donors.
+Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples. For requests using `1536_cascade`, including adaptive reductions, the worker also checks sparse interpolation weights at covered samples. A miss retries the displayed surface position, then searches for a decoded voxel center within four voxels. For residual misses the worker streams the decoded voxel centers in tiles and takes the closest donor to either surface position. The log records their count, the maximum extrapolation distance in voxel units and examples of selected donors.
 
 The 1536 material-support path uses the decoded field and explicit interpolation support. It does not classify samples by color or apply character-specific masks. The former separate surface BVHs, opacity reweighting, LayerNorm batching and local CuMesh geometry corrections remain removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
 
 ## Memory diagnostics and recovery
 
-The [OOM integration notes](OOM-investigation.md) describe the staged investigation, exception cleanup, opt-in probe/replay tools, and the successful RTX 4090 knight replay with the memory fixes. The strict 1536 verification below records the subsequent full-resolution export; visual review and repeated-job stability remain pending.
+The [OOM integration notes](OOM-investigation.md) describe the staged investigation, exception cleanup, opt-in probe/replay tools, and the successful RTX 4090 knight replay with the memory fixes. The historical strict 1536 verification below records the subsequent full-resolution export; visual review and repeated-job stability remain pending.
 
 ## UV padding validation
 
@@ -84,11 +84,18 @@ levels. This change addresses the padding stage; it cannot restore missing
 surface samples or guarantee artifact-free textures for all inputs. The provided
 GLB repair/render scripts were not rerun as part of the worker integration.
 
-## Strict 1536 verification
+## Adaptive-resolution validation and historical strict 1536 results
 
-A 1536 request now passes a token ceiling high enough to keep the requested grid
-and rejects a reduced decoded mesh before simplification. Production GPU
-eligibility remains unchanged. The previous c721c14 memory replay decoded at
+This validation branch restores upstream adaptive resolution from c721c14 while retaining
+43be161 material recovery, UV padding and memory optimizations. It removes the forced
+token override and reduced-grid rejection. No geometry or texture processing algorithm
+is otherwise changed. Production GPU eligibility remains unchanged.
+
+CPU regression checks cover a 1536 request exporting a 1408 mesh with material recovery
+still enabled, and a full-1536 export using the same upstream invocation. A controlled
+GPU replay and visual checks are pending; this policy is not a proven pinhole repair.
+
+The following results describe earlier strict-resolution revisions, not this branch. The previous c721c14 memory replay decoded at
 1408; its 43.70 GiB live and 64.17 GiB sampled device peaks do not measure full 1536.
 
 `material_support.py` uses the same native neighbor weights and feature reduction
@@ -98,9 +105,9 @@ A valid black sample with support is retained. The nearest fallback is an
 approximation that can cross a material boundary on thin or adjacent surfaces.
 
 The old GLB lacks interpolation weights, so its all-zero covered texels do not
-by themselves prove a sparse lookup miss. After deployment, use the supplied
-same-resolution 1408 control to compare sampling on the same generated field,
-then run the strict 1536 check on the dedicated 96 GB worker. Capture the
+by themselves prove a sparse lookup miss. For controlled validation, replay the original knight on an isolated 96 GB worker
+with seed 42 and the original texture, decimation and remesh settings. Do not use
+a verification script that requires exact 1536 or raises the token ceiling. Capture the
 `Material support:` counters, sampled and decoded resolutions, device.csv and
 resulting GLB. Job f958bbc5fe29 on 6b30248 confirmed 52,916 high-resolution tokens and a 1536 decode. Its export stopped at four residual material misses.
 
@@ -123,3 +130,11 @@ For standalone worker-shell replays, explicitly set `HF_HOME=/runpod-volume/hf_c
 starting Python. Such shells may not inherit the serving startup script's cache
 variables; an initial loading attempt was stopped with user approval after it
 began downloading a separate container-cache copy.
+
+## Isolated branch images
+
+Dispatch `build-runpod-image.yml` on `fix/adaptive-resolution-material-support`
+to publish only `:sha-<full-commit-sha>`. Non-main builds export a separate
+`:buildcache-test` cache and never update `:latest`. Main builds retain the production
+publication policy. Do not merge this experiment or replace the production worker
+until controlled GPU and visual validation succeeds.

@@ -58,6 +58,14 @@ jobs:
         run: |
           echo "name=ghcr.io/${OWNER,,}/spatiala-trellis2" >> "$GITHUB_OUTPUT"
           echo "legacy_cache=ghcr.io/${OWNER,,}/trellis2-runpod:buildcache" >> "$GITHUB_OUTPUT"
+          tags="ghcr.io/${OWNER,,}/spatiala-trellis2:sha-${GITHUB_SHA}"
+          cache_tag=buildcache-test
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tags="${tags},ghcr.io/${OWNER,,}/spatiala-trellis2:latest"
+            cache_tag=buildcache
+          fi
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+          echo "cache_tag=${cache_tag}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -71,16 +79,14 @@ jobs:
           file: runpod/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ steps.image.outputs.name }}:latest
-            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+          tags: ${{ steps.image.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: |
             type=registry,ref=${{ steps.image.outputs.name }}:buildcache
             type=registry,ref=${{ steps.image.outputs.legacy_cache }}
-          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max
+          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.image.outputs.cache_tag }},mode=max
           build-args: |
             MAX_JOBS=2
             SPATIALA_REVISION=${{ github.sha }}
@@ -89,4 +95,9 @@ jobs:
           IMAGE: ${{ steps.image.outputs.name }}
           COMMIT_ID: ${{ github.sha }}
         run: |
-          printf 'Container Image: `%s:latest`\n\nEnvironment variable: `commit_id=%.7s`\n\nFull image revision: `%s`\n\nSave/redeploy the endpoint after this successful image publication.\n' "$IMAGE" "$COMMIT_ID" "$COMMIT_ID" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Container Image: `%s:sha-%s`\n\nEnvironment variable: `commit_id=%.7s`\n\nFull image revision: `%s`\n' "$IMAGE" "$COMMIT_ID" "$COMMIT_ID" "$COMMIT_ID" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            printf '\nProduction latest tag also published.\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '\nTest image only: production latest tag was not changed. Do not deploy to production before validation.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
