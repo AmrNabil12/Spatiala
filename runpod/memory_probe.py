@@ -201,10 +201,13 @@ class MemoryProbe:
     def geometry_fingerprint(self, stage, value):
         """Read-only optional CPU hashes. No retained tensor, no GPU math/copy
         beyond device-to-host transfer. Never reject a generation on a hash."""
-        if not self.geometry_trace:
+        if not getattr(self, "geometry_trace", False):
             return
-        from geometry_fingerprint import fingerprint_value
         try:
+            if __package__:
+                from .geometry_fingerprint import fingerprint_value
+            else:
+                from geometry_fingerprint import fingerprint_value
             self.event("geometry_fingerprint", stage=stage, value=fingerprint_value(value))
         except Exception as error:
             self.event("warning", message=f"Geometry fingerprint unavailable at {stage}: {error}")
@@ -428,8 +431,11 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
                             for m in [inspect.getmodule(type(probe.p)), inspect.getmodule(type(engine))]},
                     model_dtypes={k: str(getattr(v, "dtype", None)) for k, v in probe.models.items()})
         if probe.geometry_trace:
-            from geometry_fingerprint import runtime_provenance
             try:
+                if __package__:
+                    from .geometry_fingerprint import runtime_provenance
+                else:
+                    from geometry_fingerprint import runtime_provenance
                 probe.event("geometry_runtime", **runtime_provenance())
             except Exception as error:
                 probe.event("warning", message=f"Runtime provenance unavailable: {error}")
