@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 import time
 
-BUDGET = 45_000_000_000
+BUDGET = 48_000_000_000
 MARGIN = 1024**3
 _ACTIVE = ContextVar("spatiala_device_memory", default=None)
 

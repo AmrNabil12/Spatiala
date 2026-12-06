@@ -1,7 +1,7 @@
 """Separate 24 GB and 48 GB queues; validate before model loading and inference."""
 import os
 
-DEVICE_BUDGET_BYTES = 45_000_000_000
+DEVICE_BUDGET_BYTES = 48_000_000_000
 STANDARD_BUDGET_BYTES = 23_000_000_000
 PIPELINE_TIERS = {"512": 24, "1024": 24, "1024_cascade": 24, "1536_cascade": 48}
 
@@ -29,7 +29,7 @@ def validate_device(name, total_bytes, count=1, pipeline_type=None):
         raise ValueError(f"Requires one {wanted}; found {name}, {total_bytes} bytes, count={count}")
     if configured and tier != int(configured):
         raise ValueError(f"Worker configured for {configured} GB GPU but detected {tier} GB GPU")
-    budget = DEVICE_BUDGET_BYTES if tier == 48 else min(STANDARD_BUDGET_BYTES, total_bytes - 512 * 1024**2)
+    budget = min(DEVICE_BUDGET_BYTES if tier == 48 else STANDARD_BUDGET_BYTES, total_bytes - 512 * 1024**2)
     return {"name": name, "total_bytes": total_bytes, "tier": tier, "budget_bytes": budget}
 
 

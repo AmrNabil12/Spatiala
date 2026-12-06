@@ -7,7 +7,7 @@ from runpod.device_memory import DeviceMemory, BUDGET, mark_profile_stage
 
 class DeviceMemoryTests(unittest.TestCase):
     def test_budget_evidence_and_rejection(self):
-        for used in (40_000_000_000, 46_000_000_000):
+        for used in (46_000_000_000, 49_000_000_000):
             with tempfile.TemporaryDirectory() as root:
                 cuda = Mock()
                 total = 48*1024**3

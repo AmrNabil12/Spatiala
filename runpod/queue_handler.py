@@ -25,6 +25,7 @@ class QueueWorker:
         self.store = store
         self.engine = engine
         self.lock = threading.Lock()
+        self.memory_only_validated = False
 
     def __call__(self, event):
         body = event.get('input')
@@ -67,6 +68,16 @@ class QueueWorker:
                         monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda,
                                                budget_bytes=policy['budget_bytes'])
                     with monitor if monitor is not None else nullcontext():
+                        if monitor is not None and not self.memory_only_validated:
+                            if __package__:
+                                from .memory_only import enabled, validate_native_forward_cache
+                            else:
+                                from memory_only import enabled, validate_native_forward_cache
+                            if enabled():
+                                progress('validating_native_forward_cache')
+                                validate_native_forward_cache()
+                                torch.cuda.empty_cache()
+                                self.memory_only_validated = True
                         progress('loading_weights')
                         if self.engine is None:
                             self.engine = Trellis2Engine()
