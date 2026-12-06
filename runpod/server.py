@@ -284,21 +284,8 @@ class Trellis2Engine:
             if on_metadata is not None:
                 on_metadata({'decoded_resolution': round(1 / mesh.voxel_size)})
             emit("simplifying_mesh")
-            if __package__:
-                from .geometry_audit import capture, checkpoint
-                from .geometry_guard import enabled as preserve_geometry, prepare_initial
-            else:
-                from geometry_audit import capture, checkpoint
-                from geometry_guard import enabled as preserve_geometry, prepare_initial
-            if preserve_geometry():
-                if not params.remesh:
-                    raise ValueError("Experimental guarded geometry path currently requires remeshing")
-                call("simplifying_mesh", prepare_initial, mesh)
-            else:
-                # Legacy baseline only: Microsoft example.py applies this face limit.
-                call("simplifying_mesh", mesh.simplify, 16_777_216)
-            capture("C_initial_simplify", mesh.vertices, mesh.faces)
-            checkpoint(mesh, params)
+            # Microsoft example.py applies this face limit before GLB export.
+            call("simplifying_mesh", mesh.simplify, 16_777_216)
             emit("baking_textures")
             glb = call("9.to_glb", self._o_voxel.postprocess.to_glb,
                 vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,

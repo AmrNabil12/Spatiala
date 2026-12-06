@@ -127,15 +127,10 @@ COPY --link runpod/cumesh-cache.patch /app/
 RUN cd /opt/TRELLIS.2 && \
     echo "e2addfca672354284b23d1541a8f49228d5a727d49220fcb8512cca2cdd38ce9  trellis2/pipelines/trellis2_image_to_3d.py" | sha256sum -c - && \
     git apply /app/cumesh-cache.patch
-COPY --link runpod/decoder_memory.py runpod/geometry_memory.py runpod/decoder_runtime.py runpod/sparse_partition.py runpod/sparse_partition_check.py /app/
-RUN python /app/decoder_runtime.py /opt/TRELLIS.2/trellis2/models/sc_vaes/sparse_unet_vae.py /usr/local/lib/python3.10/dist-packages/o_voxel/convert/flexible_dual_grid.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_to_3d.py /opt/TRELLIS.2/trellis2/modules/sparse/conv/conv_flex_gemm.py
 COPY --link runpod/material_support.py runpod/texture_padding.py runpod/texture-padding.patch /app/
 RUN cd /usr/local/lib/python3.10/dist-packages && \
     echo "ef51a1ba0f2748ffb4c265b47d382cee956f23c6a52d0f3587e6d8beccb7e54a  o_voxel/postprocess.py" | sha256sum -c - && \
     git apply --unidiff-zero /app/texture-padding.patch
-COPY --link runpod/geometry_audit.py runpod/geometry_quality.py runpod/geometry_guard.py runpod/direct_remesh.py runpod/surface_distance.py runpod/geometry_audit_runtime.py runpod/geometry_inspect.py runpod/geometry_rebake.py runpod/geometry_raster.cpp /app/
-RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_raster.cpp -o /app/geometry_raster.so && \
-    python /app/geometry_audit_runtime.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_to_3d.py /usr/local/lib/python3.10/dist-packages/o_voxel/postprocess.py
 COPY --link runpod/server.py runpod/memory_probe.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
@@ -150,6 +145,5 @@ ENV SPATIALA_REVISION=${SPATIALA_REVISION} \
     HF_HUB_ENABLE_HF_TRANSFER=1 \
     TRELLIS2_MODEL_ID=microsoft/TRELLIS.2-4B \
     SPATIALA_WORKER_MODE=queue
-
 
 CMD ["/app/start.sh"]

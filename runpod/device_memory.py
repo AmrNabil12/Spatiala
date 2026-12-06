@@ -17,33 +17,6 @@ def mark_profile_stage(stage):
         monitor.mark(stage)
 
 
-def check_active_budget():
-    monitor = _ACTIVE.get()
-    if monitor is None:
-        return
-    monitor.sample()
-    with monitor.lock:
-        if monitor.error or max(monitor.peaks.values(),default=0)>monitor.budget:
-            raise RuntimeError("Observed device memory budget exceeded during native geometry operation")
-
-
-def require_workspace(estimated_bytes, stage):
-    """Preflight native estimates against remaining observed device budget.
-
-    Release unused torch reservations first. Native sizes are estimates only.
-    Never increase allocator limit or silently reduce geometry.
-    """
-    monitor = _ACTIVE.get()
-    if monitor is None:
-        return
-    monitor.cuda.empty_cache()
-    check_active_budget()
-    free,total=monitor.cuda.mem_get_info(0)
-    available=min(free,monitor.budget-(total-free))
-    if estimated_bytes>available:
-        raise RuntimeError(f"{stage}: estimated workspace {estimated_bytes} exceeds remaining budget {available}")
-
-
 class DeviceMemory:
     def __init__(self, path, cuda, interval=0.05, budget_bytes=BUDGET):
         self.path = Path(path)
