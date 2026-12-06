@@ -16,7 +16,7 @@ autoscaling or GPU allocations for rasterization. Infinity is an unhit pixel.
 Diagnostic face transfer batches do not change generation math.
 Host vertices copied one stage at a time (cap 2 GiB), faces copied in bounded
 262144-face blocks; no mesh dumps. Fixed PNG depth scale 3.2..4.0, magenta unhit,
-orange ellipse, raw float32 depth and exact hit mask in NPZ, JSON summary.
+orange ellipse, raw float32 depth (finite = hit) and ROI mask in NPZ, JSON summary.
 Outputs in profile-*/geometry-depth/, automatically included in usual profile ZIP.
 
 01 raw dual grid; 02 decoder fill; 03 initial simplify; 04 export fill (existing
@@ -24,7 +24,7 @@ native remesher input); 05 native remesh output; 06 final simplify; 07 UV unwrap
 08 final GLB (already transformed). Converter input fields hashed in events.jsonl.
 The latter hashes are not a pre-conversion surface reconstruction: if gap exists
 at 01, compare the latent/field inputs and investigate converter separately.
-06 requires one optional CuMesh.read (conservative 64 MiB cap and >1 GiB
+06 requires one optional CuMesh.read (conservative 96 MiB cap and >1 GiB
 headroom guard); diagnostic only, skipped if budget checks fail. No other extra
 CuMesh reads. Depth errors are logged, never intentional acceptance gates.
 Additional CPU time and host RAM are expected; GPU memory qualification still
@@ -38,3 +38,10 @@ Compare the NPZ arrays at the same pixels and camera, not only the ROI median;
 the gap is localized and scalar statistics can hide it. Confirm reproduced
 location on 08 before interpreting stages. Do not repair or revert numerical
 operations until the first divergent stage is identified.
+
+Local CPU verification on the original supplied welded GLB: the same rasterizer
+and camera produce 408000 hit pixels in the crop, ROI 90th percentile depth
+3.782991 and maximum 3.796769. Compared against the original VTK render, median
+absolute depth difference 0.0000975 (99th percentile 0.002275; isolated edge
+pixels can disagree substantially). The fixed reference does reproduce the
+localized gap. No assertion that a later server run reproduces this input exactly.

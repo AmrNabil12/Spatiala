@@ -362,7 +362,7 @@ class MemoryProbe:
             return original_fill(mesh, *args, **kwargs)
 
         # Observe final simplification before UV cleanup. CuMesh.read may
-        # allocate GPU output tensors: limit this optional read to 64 MiB
+        # allocate GPU output tensors: limit this optional read to 96 MiB
         # and require ample device and PyTorch budget headroom.
         if getattr(self, "depth_trace", None) is not None:
             import cumesh
@@ -383,7 +383,7 @@ class MemoryProbe:
                         free, _ = self.cuda.mem_get_info()
                         reserved = self.cuda.memory_reserved()
                         budget = 48_000_000_000 if os.getenv("SPATIALA_GPU_TIER") == "48" else 23_000_000_000
-                        if size > 64*1024**2 or min(free, budget-reserved) < 1024**3 + size:
+                        if size > 96*1024**2 or min(free, budget-reserved) < 1024**3 + size:
                             self.event("warning", message="Final simplify depth skipped: conservative read headroom limit")
                         else:
                             self.geometry_fingerprint("after_final_simplify", mesh.read())
