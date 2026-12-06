@@ -371,8 +371,11 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
                         history.append({"decision":"probe","faces":accepted,
                                         "threshold":cost,"batch_steps":1})
                     else:
-                        stop_reason="cost_ceiling_stagnation"
-                        break
+                        # A low but positive reduction is not stagnation.
+                        # Stay inside the cost/step budget and continue.
+                        if accepted==old:
+                            stop_reason="cost_ceiling_no_progress"
+                            break
                 else:
                     cost=min(ceiling,cost*2)
         else:

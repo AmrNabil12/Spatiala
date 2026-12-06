@@ -261,7 +261,7 @@ class Audit:
                     max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
                     max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
                     max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
-            if preserve_enabled() and self.remesh_reference is not None and (stage in ("F_final_simplify","G_glb") or stage.startswith("F_progress_")):
+            if preserve_enabled() and self.remesh_reference is not None and (stage in ("F_final_simplify","G_glb","F_best_accepted") or stage.startswith("F_progress_")):
                 res=self.report["metadata"].get("decoded_resolution") or self.report["experiments"]["geometry_resolution"]
                 stats["relative_to_remesh"]=surface_metrics(self.remesh_reference,rays,1/float(res),
                     max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
@@ -324,9 +324,7 @@ class Audit:
                 stats["remesh_distance_review"]=compare(self.remesh_reference,remesh)
             # Do not pay for another comparison on a rejected progressive batch.
             if (stats.get("relative_to_remesh",{}).get("pass",False)
-                    or stats.get("remesh_distance_review",{}).get("pass",False)
-                    or not self.previous_name
-                    or not stats.get("relative_to_remesh")):
+                    or stats.get("remesh_distance_review",{}).get("pass",False)):
                 if not stats.get("surface_guard",{}).get("pass",False):
                     stats["distance_review"]=compare(self.source_reference,original)
             stats["review_candidate_bvh_built"]=candidate.bvh is not None

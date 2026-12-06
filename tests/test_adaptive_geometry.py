@@ -85,3 +85,19 @@ class AdaptiveGeometryTests(unittest.TestCase):
         self.assertLess(probes[0]["faces"],999)
         self.assertEqual(probes[0]["batch_steps"],1)
         self.assertLessEqual(max(x["threshold"] for x in r["history"] if "threshold" in x),2e-9)
+
+
+    def test_positive_progress_at_absolute_cap_does_not_stop(self):
+        mesh=FakeNative()
+        mesh.num_faces=1000
+        def step(edge,skinny,cost,timing):
+            mesh.num_faces-=1
+            return 0,mesh.num_faces
+        mesh.cu_mesh.simplify_step=step
+        r=rollback_schedule(mesh,995,snapshot=lambda m:m.num_faces,
+            restore=lambda m,s:setattr(m,"num_faces",s),
+            evaluate=lambda *args:{"pass":True},persist=lambda _:None,
+            cost_start=1e-9,cost_max=1e-9,max_steps=10,max_rollbacks=1,
+            edge_penalty=0,skinny_penalty=0,guard=lambda:None,batch_steps=1)
+        self.assertTrue(r["target_reached"])
+        self.assertEqual(r["stop_reason"],"target_reached")
