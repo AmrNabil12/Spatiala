@@ -11,7 +11,7 @@ def patch_decoder(source):
     raw = source.encode()
     if hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() != "b9902a155a8a85c5c616a4503be92f43f6fdde27":
         raise ValueError("Unexpected pinned sparse VAE source")
-    source = replace_once(source, "from ...modules.norm import LayerNorm32", "from ...modules.norm import LayerNorm32\nimport decoder_memory as _dm")
+    source = replace_once(source, "from ...modules.norm import LayerNorm32", "from ...modules.norm import LayerNorm32\nimport decoder_memory as _dm\nfrom sparse_partition import decoder_scope as _decoder_scope")
     source = replace_once(source, "        h = self.conv(x)\n        h = h.replace(self.norm(h.feats))\n        h = h.replace(self.mlp(h.feats))\n        return h + x", """        h = self.conv(x)
         if _dm.enabled(self):
             return h.replace(_dm.convnext_residual(h.feats, x.feats, self.norm, self.mlp))
@@ -52,6 +52,25 @@ def patch_decoder(source):
             _dm.release_cache(h)
         subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None""")
     source = source[:nearest_start] + nearest + source[nearest_end:]
+    # C2S inference: expand coordinates once and normalize the main branch
+    # while streaming. Keep compact skip features until conv2 returns.
+    c2s_start = source.index("class SparseResBlockC2S3d(nn.Module):")
+    c2s_end = source.index("class SparseConvNeXtBlock3d(nn.Module):")
+    c2s = source[c2s_start:c2s_end]
+    c2s = replace_once(c2s, "        h = self.updown(h, subdiv_binarized)\\n        x = self.updown(x, subdiv_binarized)", """        if (_dm.enabled(self) and subdiv_binarized is not None
+                and h.get_spatial_cache('channel2spatial_2') is None
+                and x.get_spatial_cache('channel2spatial_2') is None
+                and bool(subdiv_binarized.feats.any().item())):
+            h, compact_skip = _dm.expand_c2s_pair(h, x, subdiv_binarized, self.norm2)
+            del subdiv_binarized, x
+            h = self.conv2(h)
+            h = h.replace(_dm.add_compact_skip(h.feats, compact_skip))
+            if self.pred_subdiv:
+                return h, subdiv
+            return h
+        h = self.updown(h, subdiv_binarized)
+        x = self.updown(x, subdiv_binarized)""")
+    source = source[:c2s_start] + c2s + source[c2s_end:]
     # Scope cache eviction and head changes to the decoder; leave encoder forward intact.
     before, decoder = source.split("class SparseUnetVaeDecoder(nn.Module):", 1)
     decoder = replace_once(decoder, """                else:
@@ -78,7 +97,22 @@ def patch_decoder(source):
                     _dm.evict_neighbors(x, all_scales=True)
                     _dm.release_cache(h)
                 return h.coords""")
+    for signature in ("    def forward(self, x: sp.SparseTensor, guide_subs:", "    def upsample(self, x: sp.SparseTensor, upsample_times:"):
+        decoder = replace_once(decoder, signature, "    @_decoder_scope\\n" + signature)
     return before + "class SparseUnetVaeDecoder(nn.Module):" + decoder
+
+def patch_sparse_conv(source):
+    source = replace_once(source, "from flex_gemm.ops.spconv import sparse_submanifold_conv3d",
+                          "from flex_gemm.ops.spconv import sparse_submanifold_conv3d\\nimport sparse_partition as _partition")
+    return replace_once(source, "    neighbor_cache = x.get_spatial_cache(neighbor_cache_key)",
+        """    if _partition.should_partition(self, x):
+        # Never pass a global neighbor map into the tile path.
+        x.get_spatial_cache().pop(neighbor_cache_key, None)
+        out = _partition.partitioned_conv(x.feats, x.coords,
+            torch.Size([*x.shape, *x.spatial_shape]), self.weight, self.bias,
+            self.dilation, sparse_submanifold_conv3d)
+        return x.replace(out)
+    neighbor_cache = x.get_spatial_cache(neighbor_cache_key)""")
 
 def patch_geometry(source):
     # Apply after existing mesh_workspace lifetime patch.
@@ -120,6 +154,6 @@ def patch_pipeline(source):
 
 if __name__ == "__main__":
     import sys
-    for filename, patch in zip(sys.argv[1:], (patch_decoder, patch_geometry, patch_pipeline), strict=True):
+    for filename, patch in zip(sys.argv[1:], (patch_decoder, patch_geometry, patch_pipeline, patch_sparse_conv), strict=True):
         path = Path(filename)
         path.write_text(patch(path.read_text(encoding="utf-8")), encoding="utf-8")
