@@ -87,6 +87,21 @@ class QueueExecutionTests(unittest.TestCase):
         self.assertEqual(len(requests), 1)
         self.engine.generate_glb.assert_called_once()
 
+    def test_route_execution_timeout(self):
+        from dataclasses import replace
+        from pipeline.runpod_queue_client import RunpodQueueClient
+        client = RunpodQueueClient(self.settings, self.volume)
+        with patch.dict(os.environ, {"SPATIALA_RUNPOD_1536_EXECUTION_TIMEOUT_SECONDS": "3600",
+                                     "SPATIALA_RUNPOD_EXECUTION_TIMEOUT_SECONDS": "1800"}):
+            self.assertEqual(client.execution_timeout_ms(), 3600000)
+            standard = RunpodQueueClient(replace(self.settings, pipeline_type="1024_cascade"), self.volume)
+            self.assertEqual(standard.execution_timeout_ms(), 1800000)
+        receipt_path = self.root / "invalid.json"
+        with patch.dict(os.environ, {"SPATIALA_RUNPOD_1536_EXECUTION_TIMEOUT_SECONDS": "3601"}):
+            with self.assertRaisesRegex(ValueError, "60 to 3600"):
+                client.submit(self.image, {}, receipt_path, "test", self.image)
+        self.assertFalse(receipt_path.exists())
+
     def test_ambiguous_submission_is_not_retried(self):
         calls = []
         def handler(request):
