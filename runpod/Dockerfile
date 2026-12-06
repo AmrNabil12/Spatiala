@@ -139,6 +139,7 @@ RUN python /app/memory_only.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_
 COPY --link runpod/material_support.py runpod/texture_padding.py runpod/texture-padding.patch /app/
 RUN cd /usr/local/lib/python3.10/dist-packages && \
     echo "ef51a1ba0f2748ffb4c265b47d382cee956f23c6a52d0f3587e6d8beccb7e54a  o_voxel/postprocess.py" | sha256sum -c - && \
+    cp o_voxel/postprocess.py o_voxel/postprocess_upstream.py && \
     git apply --unidiff-zero /app/texture-padding.patch
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting

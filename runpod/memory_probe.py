@@ -419,7 +419,8 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
         keys = ["ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND", "SPARSE_DEBUG", "ATTN_DEBUG",
                 "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "SPATIALA_REVISION",
                 "SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE",
-                "SPATIALA_GEOMETRY_TRACE", "FLEX_GEMM_AUTOTUNE_CACHE_PATH"]
+                "SPATIALA_GEOMETRY_TRACE", "FLEX_GEMM_AUTOTUNE_CACHE_PATH",
+                "SPATIALA_VANILLA_EXPORT"]
         from trellis2.models.sc_vaes.fdg_vae import flexible_dual_grid_to_mesh
         mesh_source = Path(flexible_dual_grid_to_mesh.__code__.co_filename)
         probe.event("environment", mesh_converter_sha256=hashlib.sha256(mesh_source.read_bytes()).hexdigest(),

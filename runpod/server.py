@@ -287,14 +287,21 @@ class Trellis2Engine:
             # Microsoft example.py applies this face limit before GLB export.
             call("simplifying_mesh", mesh.simplify, 16_777_216)
             emit("baking_textures")
-            glb = call("9.to_glb", self._o_voxel.postprocess.to_glb,
+            # Explicit validation-only switch to the exact unpatched upstream
+            # exporter. Both paths use the same original geometry operators.
+            vanilla_export = os.getenv("SPATIALA_VANILLA_EXPORT", "0") == "1"
+            exporter = self._o_voxel.postprocess.to_glb
+            if vanilla_export:
+                from o_voxel.postprocess_upstream import to_glb as exporter
+            log.info("Export material path: %s", "vanilla upstream" if vanilla_export else "material recovery")
+            glb = call("9.to_glb", exporter,
                 vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
                 coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
                 aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
                 decimation_target=params.decimation_target, texture_size=params.texture_size,
                 remesh=params.remesh, remesh_band=params.remesh_band,
                 remesh_project=params.remesh_project, verbose=True,
-                **({"check_material_support": True} if pipeline_type == "1536_cascade" else {}),
+                **({"check_material_support": True} if pipeline_type == "1536_cascade" and not vanilla_export else {}),
             )
             emit("exporting_glb")
             call("exporting_glb", glb.export, str(temporary), extension_webp=params.extension_webp)

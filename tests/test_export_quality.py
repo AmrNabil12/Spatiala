@@ -157,3 +157,29 @@ class ExportQualityTests(unittest.TestCase):
         )
         self.assertEqual(stages, ["diffusion_inference", "simplifying_mesh",
                                   "baking_textures", "exporting_glb"])
+
+
+    def test_vanilla_export_keeps_original_geometry_arguments(self):
+        from runpod.server import GenerationParams, Trellis2Engine
+        engine = Trellis2Engine()
+        engine.status, engine.gpu_name, engine.vram_gb = 'ready', 'NVIDIA L40', 47.5
+        mesh = SimpleNamespace(vertices=[], faces=[], coords=[], attrs=[], layout={},
+                               voxel_size=1/1408, simplify=Mock())
+        engine._pipeline = Mock()
+        engine._pipeline.run.return_value = [mesh]
+        stock = Mock()
+        stock.return_value.export.side_effect = lambda path, **kw: Path(path).write_bytes(b'glb')
+        recovered = Mock()
+        engine._o_voxel = SimpleNamespace(postprocess=SimpleNamespace(to_glb=recovered))
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"SPATIALA_VANILLA_EXPORT":"1"}), patch.dict(sys.modules, {"o_voxel.postprocess_upstream": SimpleNamespace(to_glb=stock)}):
+            engine.generate_glb(None, GenerationParams(pipeline_type="1536_cascade"), Path(folder)/"mesh.glb")
+        engine._pipeline.run.assert_called_once_with(None, seed=42, preprocess_image=True, pipeline_type="1536_cascade")
+        mesh.simplify.assert_called_once_with(16_777_216)
+        recovered.assert_not_called()
+        self.assertNotIn("check_material_support",stock.call_args.kwargs)
+        self.assertIs(stock.call_args.kwargs["vertices"],mesh.vertices)
+        self.assertIs(stock.call_args.kwargs["faces"],mesh.faces)
+        self.assertEqual(stock.call_args.kwargs["voxel_size"],1/1408)
+        self.assertTrue(stock.call_args.kwargs["remesh"])
+        self.assertEqual(stock.call_args.kwargs["remesh_band"],1.0)
+        self.assertEqual(stock.call_args.kwargs["remesh_project"],0.0)
