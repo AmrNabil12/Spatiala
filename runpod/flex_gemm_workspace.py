@@ -30,7 +30,7 @@ def patched_source(source):
 
 def apply(path):
     raw = path.read_bytes()
-    blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\\0" + raw).hexdigest()
+    blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
     if blob != SOURCE_BLOB:
         raise ValueError("Unexpected FlexGEMM source blob: " + blob)
     path.write_text(patched_source(raw.decode("utf-8")))

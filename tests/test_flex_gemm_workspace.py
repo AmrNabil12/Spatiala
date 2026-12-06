@@ -22,6 +22,21 @@ class FlexGemmWorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             patched_source(source.replace(ANCHOR, ""))
 
+    def test_git_blob_hash_and_generated_cpp_escape(self):
+        import hashlib
+        from runpod import flex_gemm_workspace as workspace
+        source = HEADER + ANCHOR
+        raw = source.encode()
+        sha = hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "native.cu"
+            path.write_bytes(raw)
+            with patch.object(workspace, "SOURCE_BLOB", sha):
+                apply(path)
+            self.assertEqual(path.read_text(), patched_source(source))
+            self.assertIn("memory_only[1] == '" + chr(92) + "0'", path.read_text())
+            self.assertNotIn(chr(0), path.read_text())
+
     def test_unknown_native_source_is_never_written(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "native.cu"
