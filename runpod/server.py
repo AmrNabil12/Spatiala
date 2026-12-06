@@ -286,6 +286,12 @@ class Trellis2Engine:
             emit("simplifying_mesh")
             # Microsoft example.py applies this face limit before GLB export.
             call("simplifying_mesh", mesh.simplify, 16_777_216)
+            if __package__:
+                from .geometry_audit import capture, checkpoint
+            else:
+                from geometry_audit import capture, checkpoint
+            capture("C_initial_simplify", mesh.vertices, mesh.faces)
+            checkpoint(mesh, params)
             emit("baking_textures")
             glb = call("9.to_glb", self._o_voxel.postprocess.to_glb,
                 vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,

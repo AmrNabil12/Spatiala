@@ -10,12 +10,16 @@ if __package__:
     from .device_memory import DeviceMemory
     from .gpu_policy import validate_cuda
     from .artifact_store import ArtifactStore, publish_json
+    from .geometry_audit import session as geometry_session
+    from .geometry_quality import GeometryQualityError, enforce
     from .server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from pipeline.job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
 else:
     from device_memory import DeviceMemory
     from gpu_policy import validate_cuda
     from artifact_store import ArtifactStore, publish_json
+    from geometry_audit import session as geometry_session
+    from geometry_quality import GeometryQualityError, enforce
     from server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
 
@@ -86,9 +90,22 @@ class QueueWorker:
                         if engine.status != 'ready':
                             raise RuntimeError('Model initialization failed: ' + str(engine.error))
                         metadata = {}
-                        engine.generate_glb(image, params, directory / 'generation.tmp.glb',
-                                            on_stage=progress, profile_dir=directory,
-                                            on_metadata=metadata.update)
+                        with geometry_session(directory, {'job_id':job_id,'attempt_id':attempt,
+                                'revision':os.getenv('SPATIALA_REVISION','unknown'),
+                                'input_sha256':body['input_sha256'],'params':params.model_dump(),
+                                'gpu':policy if monitor is not None else None}, store.headroom) as audit:
+                            engine.generate_glb(image, params, directory / 'generation.tmp.glb',
+                                                on_stage=progress, profile_dir=directory,
+                                                on_metadata=metadata.update)
+                            if audit is not None:
+                                audit.report['metadata'].update(metadata)
+                                progress('auditing_exported_geometry')
+                                audit.glb(directory / 'generation.tmp.glb')
+                    if audit is not None:
+                        result_quality = audit.finish(monitor.report if monitor is not None else None)
+                        if os.getenv('SPATIALA_GEOMETRY_GATE') == '1':
+                            os.replace(directory / 'generation.tmp.glb', directory / 'review.glb')
+                            enforce(result_quality)
                     artifact = store.publish_glb(job_id, attempt, directory / 'generation.tmp.glb')
                     profiles = sorted(directory.glob('profile-*'))
                     result = {'schema_version': SCHEMA_VERSION, 'status': 'completed',
@@ -108,6 +125,9 @@ class QueueWorker:
                             'peak_stage': report['peak_stage'],
                             'sample_count': report['sample_count'],
                         }
+                    if audit is not None:
+                        result['geometry_quality'] = {'key':(directory/'geometry-quality.json').relative_to(store.root).as_posix(),
+                            'structural_pass':result_quality['structural_pass'],'quality_qualified':False}
                     # Commit point: all artifacts/profiles and engine cleanup finished first.
                     publish_json(job / 'manifest.json', result)
                     return result
@@ -116,7 +136,8 @@ class QueueWorker:
                     try:
                         publish_json(job / 'status.json', {'schema_version': SCHEMA_VERSION,
                             'job_id': job_id, 'request_fingerprint': fp, 'attempt_id': attempt,
-                            'status': 'FAILED', 'error': str(error)[:2000]})
+                            'status': 'FAILED', 'error': str(error)[:2000],
+                            **({'reason':'FAILED_QUALITY'} if isinstance(error,GeometryQualityError) else {})})
                     except OSError:
                         pass
                     raise
