@@ -57,6 +57,8 @@ class QueueWorker:
                         'status': 'IN_PROGRESS', 'stage': stage, 'time': time.time()})
                 started = time.monotonic()
                 try:
+                    if os.getenv('SPATIALA_GEOMETRY_PRESERVE') == '1' and os.getenv('SPATIALA_GEOMETRY_GATE') != '1':
+                        raise ValueError("Experimental geometry preservation requires review gate")
                     qualified = {v.strip() for v in os.getenv('SPATIALA_QUALIFIED_PIPELINES', '').split(',') if v.strip()}
                     if params.pipeline_type not in qualified:
                         raise ValueError('Pipeline is not qualified on this GPU queue; run bounded validation first')

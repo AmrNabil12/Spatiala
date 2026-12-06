@@ -16,9 +16,11 @@ from scipy.sparse.csgraph import connected_components
 if __package__:
     from .artifact_store import publish_json
     from .geometry_quality import assess, enforce
+    from .geometry_guard import enabled as preserve_enabled, surface_metrics, setting
 else:
     from artifact_store import publish_json
     from geometry_quality import assess, enforce
+    from geometry_guard import enabled as preserve_enabled, surface_metrics, setting
 
 _ACTIVE = contextvars.ContextVar("geometry_audit", default=None)
 CHUNK = 262144
@@ -192,7 +194,7 @@ class Audit:
         self.headroom=headroom
         self.report={"schema_version":1,"metadata":metadata,"stages":{},
                      "cameras":CAMERAS,"ortho_world_bounds":[-0.6,0.6],
-                     "status":"IN_PROGRESS"}
+                     "status":"IN_PROGRESS","experiments":{}}
         self.size=int(os.getenv("SPATIALA_GEOMETRY_VIEW_SIZE","512"))
         if not 128<=self.size<=1024:
             raise ValueError("Geometry view size must be 128..1024")
@@ -208,9 +210,20 @@ class Audit:
         if stage in self.report["stages"]:
             raise RuntimeError("Unexpected duplicate audit stage "+stage)
         started=time.monotonic()
-        host_guard(len(vertices)*64 + len(faces)*192)
+        # Huge early meshes need first-hit surface evidence, not repeated
+        # multi-hundred-million edge sorts. Final checks remain exhaustive.
+        light=(os.getenv("SPATIALA_GEOMETRY_AUDIT_LEVEL")=="surface"
+               and len(faces)>20_000_000 and stage not in ("F_final_simplify","G_glb"))
+        host_guard(len(vertices)*64 + len(faces)*(24 if light else 192))
         v,f=as_numpy(vertices),as_numpy(faces)
-        stats,v,f=topology(v,f,weld=weld,full=stage in ("F_final_simplify","G_glb"))
+        if light:
+            stats={"vertices":len(v),"faces":len(f),"vertex_sha256":digest(v),"face_sha256":digest(f),
+                   "nonfinite_vertices":int((~np.isfinite(v).all(axis=1)).sum()),
+                   "invalid_faces":sum(int(((f[s:s+CHUNK]<0)|(f[s:s+CHUNK]>=len(v))).any(axis=1).sum())
+                                       for s in range(0,len(f),CHUNK)),
+                   "topology_audit":"skipped_large_intermediate_surface_mode"}
+        else:
+            stats,v,f=topology(v,f,weld=weld,full=stage in ("F_final_simplify","G_glb"))
         stats["raster_file"]=None
         if not stats["invalid_faces"] and not stats["nonfinite_vertices"]:
             rays=rasterize(v,f,self.size)
@@ -227,10 +240,28 @@ class Audit:
                 self.final_reference=rays
             if stage=="G_glb" and self.final_reference is not None:
                 stats["compared_to_filled"]=compare_depth(self.final_reference,rays)
+            if preserve_enabled() and self.final_reference is not None and stage not in ("B_filled",):
+                resolution=self.report["metadata"].get("decoded_resolution")
+                if not resolution:
+                    resolution=self.report["experiments"].get("geometry_resolution")
+                if not resolution:
+                    raise RuntimeError("Quality preservation requires decoded resolution")
+                stats["surface_guard"]=surface_metrics(self.final_reference,rays,1/float(resolution),
+                    max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
+                    max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
+                    max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
             self.previous,self.previous_name=rays,stage
         stats["audit_seconds"]=time.monotonic()-started
         self.report["stages"][stage]=stats
         self.save()
+        # Abort an early destructive simplification before building its BVH.
+        if (preserve_enabled() and stage=="C_initial_simplify"
+                and not stats.get("surface_guard",{}).get("pass",False)):
+            if __package__:
+                from .geometry_quality import GeometryQualityError
+            else:
+                from geometry_quality import GeometryQualityError
+            raise GeometryQualityError("Initial simplification failed surface preservation; see geometry-quality.json")
 
     def checkpoint(self,mesh,params):
         if os.getenv("SPATIALA_GEOMETRY_CHECKPOINT")!="1":
@@ -277,6 +308,13 @@ class Audit:
 
     def finish(self,device_report=None):
         result=assess(self.report["stages"],require_closed=os.getenv("SPATIALA_GEOMETRY_REQUIRE_CLOSED")=="1")
+        if preserve_enabled():
+            for stage in ("C_initial_simplify","D_export_fill","E_remesh","F_final_simplify","G_glb"):
+                if stage=="E_remesh" and not self.report["metadata"].get("params",{}).get("remesh"):
+                    continue
+                if not self.report["stages"].get(stage,{}).get("surface_guard",{}).get("pass",False):
+                    result["failures"].append("surface preservation failed or missing: "+stage)
+                    result["structural_pass"]=False
         if self.report["metadata"].get("params",{}).get("remesh") and "E_remesh" not in self.report["stages"]:
             result["structural_pass"]=False
             result["failures"].append("missing E_remesh")
@@ -313,3 +351,14 @@ def checkpoint(mesh,params):
     a=_ACTIVE.get()
     if a is not None:
         a.checkpoint(mesh,params)
+
+
+def active():
+    return _ACTIVE.get() is not None
+
+
+def record(name,value):
+    a=_ACTIVE.get()
+    if a is not None:
+        a.report["experiments"][name]=value
+        a.save()

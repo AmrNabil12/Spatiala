@@ -9,7 +9,8 @@ def once(source,old,new):
 def patch_pipeline(source):
     source=once(source,"        meshes, subs = self.decode_shape_slat(shape_slat, resolution)",
         """        meshes, subs = self.decode_shape_slat(shape_slat, resolution)
-        from geometry_audit import capture as _geometry_capture
+        from geometry_audit import capture as _geometry_capture, record as _geometry_record
+        _geometry_record("geometry_resolution", resolution)
         for m in meshes:
             _geometry_capture("A_raw", m.vertices, m.faces)""")
     return once(source,"            m.fill_holes()",
@@ -29,8 +30,19 @@ def patch_export(source):
             del _av, _af
         if verbose:
             print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")""")
+    source=once(source,"        mesh.simplify(decimation_target, verbose=verbose)\n    \n    if use_tqdm:",
+        """        from geometry_guard import enabled as _preserve_geometry, simplify_candidate as _quality_simplify
+        if _preserve_geometry():
+            _quality_simplify(mesh, decimation_target, "final")
+        else:
+            mesh.simplify(decimation_target, verbose=verbose)
+
+    if use_tqdm:""")
     return once(source,"    # --- UV Parameterization ---",
-        """    from geometry_audit import enabled as _geometry_enabled
+        """    from geometry_guard import enabled as _preserve_geometry, final_cleanup as _quality_cleanup
+    if _preserve_geometry():
+        _quality_cleanup(mesh)
+    from geometry_audit import enabled as _geometry_enabled
     if _geometry_enabled():
         _av, _af = mesh.read()
         _geometry_capture("F_final_simplify", _av, _af)

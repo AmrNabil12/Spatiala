@@ -17,6 +17,16 @@ def mark_profile_stage(stage):
         monitor.mark(stage)
 
 
+def check_active_budget():
+    monitor = _ACTIVE.get()
+    if monitor is None:
+        return
+    monitor.sample()
+    with monitor.lock:
+        if monitor.error or max(monitor.peaks.values(),default=0)>monitor.budget:
+            raise RuntimeError("Observed device memory budget exceeded during native geometry operation")
+
+
 class DeviceMemory:
     def __init__(self, path, cuda, interval=0.05, budget_bytes=BUDGET):
         self.path = Path(path)

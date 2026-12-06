@@ -1,0 +1,227 @@
+"""Experimental quality-first geometry path. No unbounded cost escalation.
+
+CuMesh's native QEM uses boundary information and normal-flip checks. We
+bound its cost schedule and verify multi-view geometry; this is not a
+mathematical topology-preserving edge-collapse/link-condition implementation.
+"""
+import logging
+import math
+import os
+
+import numpy as np
+from scipy.ndimage import label
+
+if __package__:
+    from .geometry_quality import GeometryQualityError
+else:
+    from geometry_quality import GeometryQualityError
+
+LOG = logging.getLogger(__name__)
+
+
+def enabled():
+    return os.getenv("SPATIALA_GEOMETRY_PRESERVE") == "1"
+
+
+def setting(name, default, cast, lo, hi):
+    val = cast(os.getenv(name,str(default)))
+    if not math.isfinite(val) or not lo <= val <= hi:
+        raise ValueError(f"{name} must be in [{lo}, {hi}]")
+    return val
+
+
+def initial_target():
+    return setting("SPATIALA_INITIAL_FACE_TARGET",33554432,int,2000000,67108864)
+
+
+def surface_metrics(reference, candidate, voxel_size, *, max_voxels=6, max_fraction=.005, max_region=24):
+    """Symmetric first-hit depth loss/gain; no background averaging.
+
+    Six fixed projections are a regression signal, not a proof of 3D fidelity.
+    Disconnected pixel changes and contiguous changes are both constrained.
+    """
+    tol = max_voxels * voxel_size
+    metrics={}
+    passed=True
+    for name in reference:
+        if name.endswith("_front"):
+            continue
+        a,b=reference[name],candidate[name]
+        if a.shape != b.shape:
+            raise ValueError("Geometry camera shape changed")
+        ma,mb=np.isfinite(a),np.isfinite(b)
+        common=ma&mb
+        inward=ma&~mb
+        outward=mb&~ma
+        delta=np.zeros(a.shape,dtype=np.float32)
+        np.subtract(a,b,out=delta,where=common)
+        inward |= common & (delta>tol)
+        outward |= common & (delta< -tol)
+        def region(mask):
+            ids,n=label(mask,structure=np.ones((3,3),dtype=np.uint8))
+            return int(np.bincount(ids.ravel())[1:].max()) if n else 0
+        count=int((ma|mb).sum())
+        bad=int((inward|outward).sum())
+        biggest=max(region(inward),region(outward))
+        frac=bad/max(count,1)
+        good=count>0 and frac<=max_fraction and biggest<=max_region
+        passed &= good
+        metrics[name]={"reference_hits":int(ma.sum()),"candidate_hits":int(mb.sum()),
+                       "inward_or_missing":int(inward.sum()),"outward_or_new":int(outward.sum()),
+                       "changed_fraction":frac,"largest_changed_region":biggest,
+                       "pass":bool(good)}
+    return {"pass":bool(passed and metrics),"tolerance_world":tol,"max_voxels":max_voxels,
+            "max_fraction":max_fraction,"max_region_pixels":max_region,"views":metrics}
+
+
+def exact_cleanup(vertices, faces):
+    """Remove only exact redundant or zero-area triangles, preserve all other surfaces.
+
+    No tolerance welding, component removal, hole closing, smoothing or
+    arbitrary non-manifold face deletion. Return compact indexed geometry.
+    """
+    v=np.asarray(vertices)
+    f=np.asarray(faces)
+    if v.ndim!=2 or v.shape[1]!=3 or f.ndim!=2 or f.shape[1]!=3 or f.dtype.kind not in "iu":
+        raise ValueError("Expected triangle mesh")
+    if not np.isfinite(v).all() or (f<0).any() or (f>=len(v)).any():
+        raise GeometryQualityError("Invalid/nonfinite mesh before cleanup")
+    if len(v)>=2**31:
+        raise ValueError("Mesh exceeds int32 vertex capacity")
+    # UVs do not exist yet, so exact-position weld cannot corrupt UV seams.
+    u,inv=np.unique(v,axis=0,return_inverse=True)
+    f=inv[f].astype(np.int32)
+    keep=np.empty(len(f),dtype=bool)
+    for start in range(0,len(f),262144):
+        t=f[start:start+262144]
+        a,b,c=u[t[:,0]].astype(np.float64),u[t[:,1]].astype(np.float64),u[t[:,2]].astype(np.float64)
+        keep[start:start+len(t)]=np.any(np.cross(b-a,c-a)!=0,axis=1)
+    degenerate=int((~keep).sum())
+    f=f[keep]
+    _,first=np.unique(np.sort(f,axis=1),axis=0,return_index=True)
+    duplicate=len(f)-len(first)
+    f=f[np.sort(first)]
+    used=np.unique(f)
+    if not len(f):
+        raise GeometryQualityError("Cleanup removed all triangles")
+    result=(np.ascontiguousarray(u[used]),np.searchsorted(used,f).astype(np.int32))
+    return *result, {"exact_welded_vertices":len(v)-len(u),"removed_degenerate":degenerate,
+                     "removed_duplicate":int(duplicate),"remaining_faces":len(f)}
+
+
+def native_guard():
+    """Reject an observed budget overrun at native operation boundaries."""
+    if __package__:
+        from .device_memory import check_active_budget
+    else:
+        from device_memory import check_active_budget
+    check_active_budget()
+
+
+def capped_simplify(mesh,target,*,cost_start=1e-9,cost_max=1e-8,max_steps=256,edge_penalty=.05,skinny_penalty=.005,guard=native_guard):
+    """Use the verified native step API, not simplify()'s unlimited escalation."""
+    if target<=0 or not 0<cost_start<=cost_max or max_steps<1:
+        raise ValueError("Invalid capped simplification parameters")
+    n=int(mesh.num_faces)
+    original=n
+    history=[]
+    thresh=cost_start
+    stagnant=0
+    for step in range(max_steps):
+        if n<=target:
+            break
+        guard()
+        _,new=mesh.cu_mesh.simplify_step(edge_penalty,skinny_penalty,thresh,False)
+        guard()
+        new=int(new)
+        if not 0<new<=n:
+            raise GeometryQualityError("Native simplifier returned invalid face count")
+        history.append({"step":step+1,"threshold":thresh,"before":n,"after":new})
+        ratio=(n-new)/n
+        stagnant=stagnant+1 if ratio<.001 else 0
+        n=new
+        if n<=target:
+            break
+        if ratio<.01 and thresh<cost_max:
+            thresh=min(cost_max,thresh*2)
+            stagnant=0
+        if stagnant>=3:
+            break
+    return {"original_faces":original,"target_faces":target,"actual_faces":n,
+            "target_reached":n<=target,"max_cost":cost_max,"history":history}
+
+
+def simplify_candidate(mesh,target,stage):
+    if __package__:
+        from .geometry_audit import record
+    else:
+        from geometry_audit import record
+    report=capped_simplify(mesh,target,
+        cost_start=setting("SPATIALA_GEOMETRY_COST_START",1e-9,float,1e-12,1e-5),
+        cost_max=setting("SPATIALA_GEOMETRY_COST_MAX",1e-8,float,1e-12,1e-5),
+        max_steps=setting("SPATIALA_GEOMETRY_MAX_STEPS",256,int,1,1024),
+        edge_penalty=setting("SPATIALA_GEOMETRY_EDGE_PENALTY",.05,float,0,1),
+        skinny_penalty=setting("SPATIALA_GEOMETRY_SKINNY_PENALTY",.005,float,0,1))
+    record("simplification_"+stage,report)
+    LOG.info("Quality simplification %s: %d -> %d faces, target=%d, max_cost=%g",
+             stage,report["original_faces"],report["actual_faces"],target,report["max_cost"])
+    if not report["target_reached"]:
+        raise GeometryQualityError(f"{stage}: cost cap reached at {report['actual_faces']} faces; target={target}; not increasing cost")
+    return report
+
+
+def prepare_initial(mesh):
+    import cumesh
+    import torch
+    if __package__:
+        from .geometry_audit import active,record
+    else:
+        from geometry_audit import active,record
+    if not active():
+        raise RuntimeError("Quality preservation requires SPATIALA_GEOMETRY_AUDIT=1 or GATE=1")
+    torch.cuda.empty_cache()
+    native=cumesh.CuMesh()
+    native.init(mesh.vertices,mesh.faces)
+    native_guard()
+    # Do not split tens of millions of raw non-manifold edges into duplicate
+    # vertices or delete arbitrary incident faces. Clean redundancies first.
+    before=int(native.num_faces)
+    native.remove_duplicate_faces()
+    native_guard()
+    native.remove_degenerate_faces()
+    native_guard()
+    record("initial_cleanup",{"faces_before":before,"faces_after":int(native.num_faces),
+                              "method":"CuMesh duplicate/degenerate removal; no component deletion"})
+    mode=os.getenv("SPATIALA_GEOMETRY_INITIAL_MODE","guarded")
+    if mode=="guarded":
+        simplify_candidate(native,initial_target(),"initial")
+    elif mode!="raw":
+        raise ValueError("SPATIALA_GEOMETRY_INITIAL_MODE must be guarded or raw")
+    mesh.vertices,mesh.faces=native.read()
+    del native
+    torch.cuda.empty_cache()
+    native_guard()
+
+
+def final_cleanup(mesh):
+    import torch
+    if __package__:
+        from .geometry_audit import host_guard,record
+    else:
+        from geometry_audit import host_guard,record
+    v,f=mesh.read()
+    host_guard(len(v)*64+len(f)*192)
+    vv,ff,report=exact_cleanup(v.detach().cpu().numpy(),f.detach().cpu().numpy())
+    device=v.device
+    del v,f
+    mesh.init(torch.from_numpy(vv).to(device=device,dtype=torch.float32),
+              torch.from_numpy(ff).to(device=device,dtype=torch.int32))
+    native_guard()
+    # Split non-manifold incidence for UV preparation, without deleting faces.
+    # Exact-position-welded final audit will still reject geometric intersections.
+    mesh.repair_non_manifold_edges()
+    native_guard()
+    mesh.unify_face_orientations()
+    native_guard()
+    report["after_native_repair_faces"]=int(mesh.num_faces)
+    record("final_cleanup",report)

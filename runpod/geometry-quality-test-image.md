@@ -29,3 +29,24 @@ If checkpoint enabled and enough space reserved, run one explicit candidate on a
 python /app/geometry_rebake.py /runpod-volume/queue-jobs/JOB/attempts/ATTEMPT/frozen-export /runpod-volume/geometry-candidates/knight-no-remesh --no-remesh
 ```
 Run baseline without flags first; other candidates may use --band 1.5 or --project 0.1 independently, never automatically. The script verifies array hashes, enforces the same memory budget, preserves requested texture/face counts, and does not create completion manifests. It does not repair raw decoder geometry or compare frozen latent fields. Actual GPU validation still required. Do not start a GPU pod just for offline inspection.
+
+## Quality-preservation experimental revision
+Evidence from af7933bf5bcf441ba054096cb3579c78: ~149M raw triangles, ~34M nonmanifold edges; initial 16.8M-face simplification accounted for 15,436 of 17,536 significant inward depth changes. Final welded mesh failed with 50,869 nonmanifold edges and 18,047 duplicate faces. No specific skull-hole origin proved. GPU peak ~34.85 GB.
+
+Enable on 48 GB test endpoint:
+SPATIALA_GEOMETRY_PRESERVE=1
+SPATIALA_GEOMETRY_AUDIT=1
+SPATIALA_GEOMETRY_GATE=1
+SPATIALA_GEOMETRY_AUDIT_LEVEL=surface
+SPATIALA_GEOMETRY_INITIAL_MODE=guarded
+SPATIALA_INITIAL_FACE_TARGET=33554432
+SPATIALA_GEOMETRY_COST_START=1e-9
+SPATIALA_GEOMETRY_COST_MAX=1e-8
+SPATIALA_GEOMETRY_EDGE_PENALTY=0.05
+SPATIALA_GEOMETRY_SKINNY_PENALTY=0.005
+SPATIALA_GEOMETRY_MAX_STEPS=256
+SPATIALA_SURFACE_MAX_VOXELS=6
+SPATIALA_SURFACE_MAX_FRACTION=0.005
+SPATIALA_SURFACE_MAX_REGION=24
+
+These are conservative experimental starting bounds, not GPU-qualified thresholds. Guarded mode cleans native duplicate/degenerate topology, then uses bounded native QEM cost steps rather than automatic cost escalation. C is compared against B; failure stops before remeshing. F is cost bounded at the original final target. Final pre-UV cleanup welds only exact coincident positions, removes exact zero-area/duplicate triangles, splits incident nonmanifold edges without arbitrary face deletion and unifies winding. Geometrically nonmanifold edges after exact position welding still fail. No blind filling or small-component deletion added. The existing material support and UV logic are unchanged. Stage C/D/E/F/G symmetric depth checks compare to B; missing stages fail. Fixed views and QEM are not proof of topology or semantic fidelity; no guaranteed skull reconstruction. Guarded path currently requires remesh; no-remesh remains a separate baseline experiment. Optional INITIAL_MODE=raw bypasses initial simplification after cleanup, but can exceed 45 GB during native BVH construction, not recommended on 48 GB without separate capacity qualification. Native peak sampling is imperfect; guard checks observed budget at step boundaries, cannot preempt native allocation. All modes preserve adaptive resolution, decoder precision, user texture size and target. No automatic retries or lowered quality. If cost/geometry guard fails, inspect report before deciding any next candidate, do not raise costs blindly. Large early stage audit uses depth and hashes only in surface mode; F/G full topology checks remain. No guarantee that changes to upstream native wheel beyond the deployed cached image preserve behavior; validate actual GPU.
