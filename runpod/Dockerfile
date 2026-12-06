@@ -141,6 +141,8 @@ RUN cd /usr/local/lib/python3.10/dist-packages && \
     echo "ef51a1ba0f2748ffb4c265b47d382cee956f23c6a52d0f3587e6d8beccb7e54a  o_voxel/postprocess.py" | sha256sum -c - && \
     cp o_voxel/postprocess.py o_voxel/postprocess_upstream.py && \
     git apply --unidiff-zero /app/texture-padding.patch
+COPY --link runpod/geometry_depth.cpp runpod/geometry_depth.py /app/
+RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/geometry_depth.so
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.

@@ -49,6 +49,8 @@ class MemoryProbe:
         self.seen_ops = set()
         self.owner = threading.get_ident()
         self.geometry_trace = os.getenv("SPATIALA_GEOMETRY_TRACE", "0") == "1"
+        self.depth_trace = None
+        self.depth_requested = os.getenv("SPATIALA_GEOMETRY_DEPTH", "0") == "1"
         self.models = dict(self.p.models)
         for name in ("image_cond_model", "rembg_model"):
             helper = getattr(self.p, name, None)
@@ -198,9 +200,21 @@ class MemoryProbe:
                 log.exception("Failed to finish CUDA diagnostics")
             raise
 
+    def capture_depth(self, stage, value):
+        trace = getattr(self, "depth_trace", None)
+        if trace is None:
+            return
+        try:
+            result = trace.capture(stage, value)
+            if result is not None:
+                self.event("geometry_depth", stage=stage, **result)
+        except Exception as error:
+            self.event("warning", message=f"Depth trace unavailable at {stage}: {error}")
+
     def geometry_fingerprint(self, stage, value):
         """Read-only optional CPU hashes. No retained tensor, no GPU math/copy
         beyond device-to-host transfer. Never reject a generation on a hash."""
+        self.capture_depth(stage, value)
         if not getattr(self, "geometry_trace", False):
             return
         try:
@@ -263,6 +277,9 @@ class MemoryProbe:
                         with self.stage(mod.__name__ + "." + _name, detailed=False):
                             if mod.__name__ == "cumesh.remeshing":
                                 self.geometry_fingerprint("before_native_remesh", args[:2])
+                            if mod.__name__ == "trellis2.models.sc_vaes.fdg_vae" and getattr(self, "depth_trace", None) is not None:
+                                # Exact converter inputs, not a synthetic reconstructed mesh.
+                                self.geometry_fingerprint("dual_grid_input_fields", args[:4])
                             result = _fn(*args, **kw)
                             if mod.__name__ in ("cumesh.remeshing", "trellis2.models.sc_vaes.fdg_vae"):
                                 self.geometry_fingerprint(mod.__name__ + "." + _name, result)
@@ -344,6 +361,46 @@ class MemoryProbe:
                     return result
             return original_fill(mesh, *args, **kwargs)
 
+        # Observe final simplification before UV cleanup. CuMesh.read may
+        # allocate GPU output tensors: limit this optional read to 64 MiB
+        # and require ample device and PyTorch budget headroom.
+        if getattr(self, "depth_trace", None) is not None:
+            import cumesh
+            original_simplify = cumesh.CuMesh.simplify
+            original_uv = cumesh.CuMesh.uv_unwrap
+
+            def exporting():
+                return threading.get_ident() == self.owner and any(
+                    f["name"] == "9.to_glb" for f in self.stack)
+
+            @functools.wraps(original_simplify)
+            def simplify(mesh, *args, **kw):
+                result = original_simplify(mesh, *args, **kw)
+                if exporting():
+                    try:
+                        # Conservative 8 bytes per coordinate/index.
+                        size = 24 * (mesh.num_vertices + mesh.num_faces)
+                        free, _ = self.cuda.mem_get_info()
+                        reserved = self.cuda.memory_reserved()
+                        budget = 48_000_000_000 if os.getenv("SPATIALA_GPU_TIER") == "48" else 23_000_000_000
+                        if size > 64*1024**2 or min(free, budget-reserved) < 1024**3 + size:
+                            self.event("warning", message="Final simplify depth skipped: conservative read headroom limit")
+                        else:
+                            self.geometry_fingerprint("after_final_simplify", mesh.read())
+                    except Exception as error:
+                        self.event("warning", message=f"Final simplify depth unavailable: {error}")
+                return result
+
+            @functools.wraps(original_uv)
+            def uv(mesh, *args, **kw):
+                result = original_uv(mesh, *args, **kw)
+                if exporting():
+                    self.geometry_fingerprint("after_uv_unwrap", result[:2])
+                return result
+
+            cleanup.enter_context(patch.object(cumesh.CuMesh, "simplify", simplify))
+            cleanup.enter_context(patch.object(cumesh.CuMesh, "uv_unwrap", uv))
+
         wrap(self.cuda, "empty_cache", release_cache)
         cleanup.enter_context(patch.object(Mesh, "fill_holes", fill))
 
@@ -420,7 +477,7 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
                 "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "SPATIALA_REVISION",
                 "SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE",
                 "SPATIALA_GEOMETRY_TRACE", "FLEX_GEMM_AUTOTUNE_CACHE_PATH",
-                "SPATIALA_VANILLA_EXPORT"]
+                "SPATIALA_VANILLA_EXPORT", "SPATIALA_GEOMETRY_DEPTH"]
         from trellis2.models.sc_vaes.fdg_vae import flexible_dual_grid_to_mesh
         mesh_source = Path(flexible_dual_grid_to_mesh.__code__.co_filename)
         probe.event("environment", mesh_converter_sha256=hashlib.sha256(mesh_source.read_bytes()).hexdigest(),
@@ -445,6 +502,15 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
             cleanup.callback(probe.cuda.memory._record_memory_history, enabled=None)
         except (AttributeError, RuntimeError, TypeError) as error:
             probe.event("warning", message=f"Memory history unavailable: {error}")
+        if probe.depth_requested:
+            try:
+                if __package__:
+                    from .geometry_depth import GeometryDepthTrace
+                else:
+                    from geometry_depth import GeometryDepthTrace
+                probe.depth_trace = GeometryDepthTrace(directory)
+            except Exception as error:
+                probe.event("warning", message=f"Depth trace initialization failed: {error}")
         probe.instrument(cleanup)
         log.info("CUDA memory profile: %s", directory)
         with probe.stage("job"):
