@@ -57,7 +57,7 @@ def patch_decoder(source):
     c2s_start = source.index("class SparseResBlockC2S3d(nn.Module):")
     c2s_end = source.index("class SparseConvNeXtBlock3d(nn.Module):")
     c2s = source[c2s_start:c2s_end]
-    c2s = replace_once(c2s, "        h = self.updown(h, subdiv_binarized)\\n        x = self.updown(x, subdiv_binarized)", """        if (_dm.enabled(self) and subdiv_binarized is not None
+    c2s = replace_once(c2s, "        h = self.updown(h, subdiv_binarized)\n        x = self.updown(x, subdiv_binarized)", """        if (_dm.enabled(self) and subdiv_binarized is not None
                 and h.get_spatial_cache('channel2spatial_2') is None
                 and x.get_spatial_cache('channel2spatial_2') is None
                 and bool(subdiv_binarized.feats.any().item())):
@@ -98,15 +98,15 @@ def patch_decoder(source):
                     _dm.release_cache(h)
                 return h.coords""")
     for signature in ("    def forward(self, x: sp.SparseTensor, guide_subs:", "    def upsample(self, x: sp.SparseTensor, upsample_times:"):
-        decoder = replace_once(decoder, signature, "    @_decoder_scope\\n" + signature)
+        decoder = replace_once(decoder, signature, "    @_decoder_scope\n" + signature)
     return before + "class SparseUnetVaeDecoder(nn.Module):" + decoder
 
 def patch_sparse_conv(source):
     raw = source.encode()
-    if hashlib.sha1(f"blob {len(raw)}\\0".encode() + raw).hexdigest() != "d25619475e4bf39307f97d47b3828b19c48cd7da":
+    if hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest() != "d25619475e4bf39307f97d47b3828b19c48cd7da":
         raise ValueError("Unexpected pinned sparse convolution source")
     source = replace_once(source, "from flex_gemm.ops.spconv import sparse_submanifold_conv3d",
-                          "from flex_gemm.ops.spconv import sparse_submanifold_conv3d\\nimport sparse_partition as _partition")
+                          "from flex_gemm.ops.spconv import sparse_submanifold_conv3d\nimport sparse_partition as _partition")
     source = replace_once(source, "    neighbor_cache = x.get_spatial_cache(neighbor_cache_key)",
         """    if _partition.should_partition(self, x):
         # Never pass a global neighbor map into the tile path.
@@ -118,7 +118,7 @@ def patch_sparse_conv(source):
     neighbor_cache = x.get_spatial_cache(neighbor_cache_key)""")
     # No gradients are needed in decoder inference; avoid backward-only map
     # metadata even on the stock path. Training and other models are unchanged.
-    return replace_once(source, "        x.feats,\\n        x.coords,\\n        torch.Size([*x.shape, *x.spatial_shape]),\\n        self.weight,\\n        self.bias,",
+    return replace_once(source, "        x.feats,\n        x.coords,\n        torch.Size([*x.shape, *x.spatial_shape]),\n        self.weight,\n        self.bias,",
         """        x.feats.detach() if _partition.inference_active(self) else x.feats,
         x.coords,
         torch.Size([*x.shape, *x.spatial_shape]),
