@@ -14,24 +14,13 @@ def required_tier(pipeline_type):
 
 
 def validate_device(name, total_bytes, count=1, pipeline_type=None):
-    configured = os.getenv("SPATIALA_GPU_TIER", "").strip()
-    reference = os.getenv("SPATIALA_REFERENCE_VALIDATION", "0").strip()
-    if reference not in ("0", "1"):
-        raise ValueError("SPATIALA_REFERENCE_VALIDATION must be 0 or 1")
-    if reference == "1":
-        # Explicit, temporary reference endpoint; never a production route.
-        if (configured != "96" or count != 1 or not name
-                or not 88 * 1024**3 <= total_bytes <= 98 * 1024**3
-                or pipeline_type not in (None, "1536_cascade")):
-            raise ValueError("Reference validation requires one 96 GB GPU, tier 96, and 1536_cascade only")
-        return {"name": name, "total_bytes": total_bytes, "tier": 96,
-                "budget_bytes": total_bytes, "reference_validation": True}
     if 22 * 1024**3 <= total_bytes <= 25 * 1024**3:
         tier = 24
     elif 44 * 1024**3 <= total_bytes <= 49 * 1024**3:
         tier = 48
     else:
         tier = None
+    configured = os.getenv("SPATIALA_GPU_TIER", "").strip()
     if configured not in ("", "24", "48"):
         raise ValueError("SPATIALA_GPU_TIER must be 24 or 48")
     expected = required_tier(pipeline_type) if pipeline_type is not None else (int(configured) if configured else None)

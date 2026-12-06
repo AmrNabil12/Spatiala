@@ -48,6 +48,7 @@ class MemoryProbe:
         self.failure = None
         self.seen_ops = set()
         self.owner = threading.get_ident()
+        self.geometry_trace = os.getenv("SPATIALA_GEOMETRY_TRACE", "0") == "1"
         self.models = dict(self.p.models)
         for name in ("image_cond_model", "rembg_model"):
             helper = getattr(self.p, name, None)
@@ -197,10 +198,29 @@ class MemoryProbe:
                 log.exception("Failed to finish CUDA diagnostics")
             raise
 
+    def geometry_fingerprint(self, stage, value):
+        """Read-only optional CPU hashes. No retained tensor, no GPU math/copy
+        beyond device-to-host transfer. Never reject a generation on a hash."""
+        if not self.geometry_trace:
+            return
+        from geometry_fingerprint import fingerprint_value
+        try:
+            self.event("geometry_fingerprint", stage=stage, value=fingerprint_value(value))
+        except Exception as error:
+            self.event("warning", message=f"Geometry fingerprint unavailable at {stage}: {error}")
+
     def call(self, name, fn, *args, **kwargs):
         with self.stage(name, self.facts((args, kwargs))) as frame:
+            if name == "simplifying_mesh":
+                self.geometry_fingerprint("before_initial_simplify", getattr(fn, "__self__", None))
             result = fn(*args, **kwargs)
             frame["output"] = self.facts(result)
+            if name in ("1.preprocess", "2.condition", "3.sparse_structure", "5.decoder_upsample",
+                        "7.texture", "8.shape_decode", "8.texture_decode", "8.decode_latent",
+                        "pipeline.run", "9.to_glb"):
+                self.geometry_fingerprint(name, result)
+            elif name == "simplifying_mesh":
+                self.geometry_fingerprint("after_initial_simplify", getattr(fn, "__self__", None))
             if name == "2.condition":
                 frame["output"]["cond_tokens"] = result["cond"].shape[1]
             elif name == "3.sparse_structure":
@@ -238,7 +258,12 @@ class MemoryProbe:
                     if mod.__name__ in ("nvdiffrast.torch", "cumesh.remeshing",
                                         "trellis2.models.sc_vaes.fdg_vae"):
                         with self.stage(mod.__name__ + "." + _name, detailed=False):
-                            return _fn(*args, **kw)
+                            if mod.__name__ == "cumesh.remeshing":
+                                self.geometry_fingerprint("before_native_remesh", args[:2])
+                            result = _fn(*args, **kw)
+                            if mod.__name__ in ("cumesh.remeshing", "trellis2.models.sc_vaes.fdg_vae"):
+                                self.geometry_fingerprint(mod.__name__ + "." + _name, result)
+                            return result
                 return _fn(*args, **kw)
             cleanup.enter_context(patch.object(mod, name, observed))
 
@@ -275,6 +300,7 @@ class MemoryProbe:
             finally:
                 sys.settrace(None)
             self.leave()
+            self.geometry_fingerprint("cascade_result", result)
             return result
 
     def instrument(self, cleanup):
@@ -309,7 +335,10 @@ class MemoryProbe:
         def fill(mesh, *args, **kwargs):
             if at_decode_boundary():
                 with self.stage("8.fill_holes", detailed=False):
-                    return original_fill(mesh, *args, **kwargs)
+                    self.geometry_fingerprint("before_decoder_fill_holes", mesh)
+                    result = original_fill(mesh, *args, **kwargs)
+                    self.geometry_fingerprint("after_decoder_fill_holes", mesh)
+                    return result
             return original_fill(mesh, *args, **kwargs)
 
         wrap(self.cuda, "empty_cache", release_cache)
@@ -385,7 +414,9 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
         probe.stream = cleanup.enter_context((directory / "events.jsonl").open("w"))
         (directory / "nvidia-smi-before.txt").write_text(_smi())
         keys = ["ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND", "SPARSE_DEBUG", "ATTN_DEBUG",
-                "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "SPATIALA_REVISION"]
+                "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "SPATIALA_REVISION",
+                "SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE",
+                "SPATIALA_GEOMETRY_TRACE", "FLEX_GEMM_AUTOTUNE_CACHE_PATH"]
         from trellis2.models.sc_vaes.fdg_vae import flexible_dual_grid_to_mesh
         mesh_source = Path(flexible_dual_grid_to_mesh.__code__.co_filename)
         probe.event("environment", mesh_converter_sha256=hashlib.sha256(mesh_source.read_bytes()).hexdigest(),
@@ -396,6 +427,12 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
                     source={m.__name__: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
                             for m in [inspect.getmodule(type(probe.p)), inspect.getmodule(type(engine))]},
                     model_dtypes={k: str(getattr(v, "dtype", None)) for k, v in probe.models.items()})
+        if probe.geometry_trace:
+            from geometry_fingerprint import runtime_provenance
+            try:
+                probe.event("geometry_runtime", **runtime_provenance())
+            except Exception as error:
+                probe.event("warning", message=f"Runtime provenance unavailable: {error}")
         try:
             probe.cuda.memory._record_memory_history(max_entries=50000)
             cleanup.callback(probe.cuda.memory._record_memory_history, enabled=None)

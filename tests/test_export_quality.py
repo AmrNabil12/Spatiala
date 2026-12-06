@@ -37,6 +37,7 @@ class ExportQualityTests(unittest.TestCase):
         engine = Trellis2Engine()
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {
             "TRELLIS2_LEGACY_PROCESSING": "1", "TRELLIS2_LOW_VRAM": "1",
+            "SPATIALA_MEMORY_ONLY": "0",
         }):
             engine._load_worker()
         self.assertEqual(engine.status, "ready")
@@ -49,6 +50,14 @@ class ExportQualityTests(unittest.TestCase):
         self.assertFalse(pipeline.low_vram)
         pipeline.cuda.assert_called_once_with()
         factory.from_pretrained.assert_called_once_with(engine.model_id)
+        with torch.no_grad():
+            shape_reference = shape(features).clone()
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"SPATIALA_MEMORY_ONLY": "1"}):
+            engine._load_worker()
+        self.assertEqual(engine.status, "ready")
+        self.assertTrue(all(p.requires_grad for p in shape.parameters()))
+        with torch.no_grad():
+            self.assertTrue(torch.equal(shape_reference.view(torch.uint8), shape(features).view(torch.uint8)))
 
     def test_inference_failure_keeps_the_requested_pipeline(self):
         from runpod.server import GenerationParams, Trellis2Engine

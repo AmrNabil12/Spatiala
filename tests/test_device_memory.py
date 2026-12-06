@@ -42,18 +42,3 @@ class DeviceMemoryTests(unittest.TestCase):
                 monitor.mark("decode")
             self.assertEqual(monitor.report["budget_bytes"], 23_000_000_000)
             self.assertLess(cuda.set_per_process_memory_fraction.call_args.args[0], 1)
-
-
-    def test_reference_monitor_records_production_comparison_without_allocator_cap(self):
-        with tempfile.TemporaryDirectory() as root:
-            cuda = Mock()
-            total = 95 * 1024**3
-            used = 65_000_000_000
-            cuda.mem_get_info.return_value = (total-used,total)
-            with DeviceMemory(Path(root) / "device-memory.json", cuda, interval=10,
-                              budget_bytes=total, reference_validation=True) as monitor:
-                monitor.mark("decode")
-            cuda.set_per_process_memory_fraction.assert_not_called()
-            self.assertTrue(monitor.report["reference_validation"])
-            self.assertTrue(monitor.report["observed_within_budget"])
-            self.assertFalse(monitor.report["observed_within_48gb"])
