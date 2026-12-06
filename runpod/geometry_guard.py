@@ -299,7 +299,8 @@ def validate_native_geometry():
 def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
                       cost_start,cost_max,max_steps,max_rollbacks,
                       edge_penalty,skinny_penalty,guard=native_guard,
-                      batch_fraction=.10,batch_steps=12):
+                      batch_fraction=.10,batch_steps=12,
+                      step_yield_fraction=.01,step_yield_patience=0):
     """Transactional native collapse batches with a CPU last-good checkpoint.
 
     Rejected geometry is never the starting point of another batch.
@@ -308,6 +309,9 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
     """
     if not 0<cost_start<=cost_max or target<1 or max_steps<1 or max_rollbacks<0 or not 0<batch_fraction<1 or batch_steps<1:
         raise ValueError("Invalid rollback simplification schedule")
+    if not 0<step_yield_fraction<=.1 or not 0<=step_yield_patience<=batch_steps:
+        raise ValueError("Invalid per-step yield policy")
+    import time
     original=accepted=int(mesh.num_faces)
     saved=snapshot(mesh)
     cost=cost_start
@@ -321,7 +325,10 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
     while accepted>target and steps<max_steps:
         batches+=1
         n=accepted
+        low_yield_steps=0
+        batch_end="batch_step_limit"
         for _ in range(min(batch_limit,max_steps-steps)):
+            step_started=time.monotonic()
             guard()
             _,new=mesh.cu_mesh.simplify_step(edge_penalty,skinny_penalty,cost,False)
             guard()
@@ -329,11 +336,29 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
             if not 0<new<=n:
                 raise GeometryQualityError("Native simplifier returned invalid face count")
             steps+=1
-            history.append({"step":steps,"batch":batches,"threshold":cost,"before":n,"after":new})
+            reduction=(n-new)/n
+            history.append({"step":steps,"batch":batches,"threshold":cost,"before":n,"after":new,
+                            "reduction_fraction":reduction,"seconds":time.monotonic()-step_started})
+            low_yield_steps=low_yield_steps+1 if reduction<step_yield_fraction else 0
             n=new
-            if n<=target or n<=accepted*(1-batch_fraction) or history[-1]["before"]==n:
+            if n<=target:
+                batch_end="target_reached"
                 break
+            if n<=accepted*(1-batch_fraction):
+                batch_end="face_reduction_checkpoint"
+                break
+            if reduction==0:
+                batch_end="no_step_progress"
+                break
+            if (step_yield_patience and low_yield_steps>=step_yield_patience
+                    and not probing and (cost<ceiling or rejected is not None)):
+                # Evaluate the low-yield geometry before changing any cost.
+                # This avoids spending whole batches at an exhausted threshold.
+                batch_end="low_step_yield"
+                break
+        audit_started=time.monotonic()
         result=evaluate(mesh,batches,steps)
+        audit_seconds=time.monotonic()-audit_started
         if result["pass"]:
             old=accepted
             accepted=n
@@ -342,7 +367,8 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
             if accepted>target:
                 saved=snapshot(mesh)
             history.append({"batch":batches,"decision":"accepted","faces":accepted,
-                            "threshold":cost,"surface":result})
+                            "threshold":cost,"surface":result,"batch_end":batch_end,
+                            "audit_seconds":audit_seconds})
             persist({"original_faces":original,"target_faces":target,"actual_faces":accepted,
                      "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":accepted<=target})
             if accepted<=target:
@@ -361,7 +387,7 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
                     break
             elif batch_limit<batch_steps and accepted<old:
                 batch_limit=min(batch_steps,batch_limit*2)
-            if (old-accepted)/old<.01:
+            if (old-accepted)/old<.01 or batch_end=="low_step_yield":
                 if cost>=ceiling:
                     if rejected is not None and accepted<rejected["faces"] and rollbacks<=max_rollbacks:
                         cost=rejected["cost"]
@@ -381,7 +407,8 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
         else:
             rollbacks+=1
             history.append({"batch":batches,"decision":"rollback","rejected_faces":n,
-                            "restored_faces":accepted,"threshold":cost,"surface":result})
+                            "restored_faces":accepted,"threshold":cost,"surface":result,
+                            "batch_end":batch_end,"audit_seconds":audit_seconds})
             restore(mesh,saved)
             guard()
             persist({"original_faces":original,"target_faces":target,"actual_faces":accepted,
@@ -438,6 +465,7 @@ def rollback_final_simplify(mesh,target):
         return result
     def persist(report):
         record("simplification_final",report)
+    batch_steps=setting("SPATIALA_FINAL_BATCH_STEPS",12,int,1,32)
     report=rollback_schedule(mesh,target,snapshot=snapshot,restore=restore,
         evaluate=evaluate,persist=persist,
         cost_start=setting("SPATIALA_GEOMETRY_COST_START",1e-9,float,1e-12,1e-5),
@@ -445,7 +473,9 @@ def rollback_final_simplify(mesh,target):
         max_steps=setting("SPATIALA_GEOMETRY_MAX_STEPS",256,int,1,1024),
         max_rollbacks=setting("SPATIALA_FINAL_MAX_ROLLBACKS",3,int,0,8),
         batch_fraction=setting("SPATIALA_FINAL_BATCH_FRACTION",.10,float,.02,.25),
-        batch_steps=setting("SPATIALA_FINAL_BATCH_STEPS",12,int,1,32),
+        batch_steps=batch_steps,
+        step_yield_fraction=setting("SPATIALA_FINAL_STEP_YIELD_FRACTION",.01,float,.001,.1),
+        step_yield_patience=setting("SPATIALA_FINAL_STEP_YIELD_PATIENCE",min(2,batch_steps),int,0,batch_steps),
         edge_penalty=setting("SPATIALA_GEOMETRY_EDGE_PENALTY",.05,float,0,1),
         skinny_penalty=setting("SPATIALA_GEOMETRY_SKINNY_PENALTY",.005,float,0,1))
     persist(report)
