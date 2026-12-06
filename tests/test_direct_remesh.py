@@ -61,3 +61,26 @@ class DirectRemeshTests(unittest.TestCase):
         bvh=FakeBVH()
         torch.testing.assert_close(project(v,orig,f,bvh,.7,chunk=4),expected,rtol=0,atol=0)
         self.assertLessEqual(max(bvh.rows),4)
+
+
+    def test_dual_edge_localization_matches_face_incidence(self):
+        from runpod.geometry_memory import localize_edges
+        import os
+        from unittest.mock import patch
+        coords=torch.cartesian_prod(*[torch.arange(4,dtype=torch.int32)]*3)
+        table=CpuHash()
+        keys=torch.cat([torch.zeros_like(coords[:,:1]),coords],dim=1)
+        table.hashmap_insert_3d_idx_as_val_cuda(None,None,keys,4,4,4)
+        offsets=torch.tensor([[[[0,0,0],[0,0,1],[0,1,1],[0,1,0]],
+            [[0,0,0],[1,0,0],[1,0,1],[0,0,1]],[[0,0,0],[0,1,0],[1,1,0],[1,0,0]]]],dtype=torch.int32)
+        torch.manual_seed(7)
+        all_neigh=coords[:,None,None,:]+offsets
+        flags=(torch.rand(len(coords),3)>.15)&(all_neigh<4).all(3).all(2)
+        neigh=all_neigh[flags]
+        keys=torch.cat([torch.zeros_like(neigh.reshape(-1,3)[:,:1]),neigh.reshape(-1,3)],dim=1)
+        q=table.hashmap_lookup_3d_cuda(None,None,keys,4,4,4).long().reshape(-1,4)
+        edges=torch.cat([q[:,[0,1]],q[:,[1,2]],q[:,[2,3]],q[:,[3,0]]])
+        _,counts=torch.unique(edges.sort(1).values,dim=0,return_counts=True)
+        result=localize_edges(coords,flags,(None,None),table.hashmap_lookup_3d_cuda,[4]*3,7,4)
+        self.assertEqual(result["axis_edges_incidence_1_to_4"],[(counts==i).sum().item() for i in range(1,5)])
+        self.assertEqual(sum(r["count"] for r in result["nonmanifold_bins"]),(counts>2).sum().item())

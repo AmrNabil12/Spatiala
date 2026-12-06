@@ -214,7 +214,8 @@ class Audit:
         # Huge early meshes need first-hit surface evidence, not repeated
         # multi-hundred-million edge sorts. Final checks remain exhaustive.
         light=(os.getenv("SPATIALA_GEOMETRY_AUDIT_LEVEL")=="surface"
-               and len(faces)>20_000_000 and stage not in ("F_final_simplify","G_glb"))
+               and (len(faces)>20_000_000 or stage.startswith("F_progress_"))
+               and stage not in ("F_final_simplify","G_glb"))
         host_guard(len(vertices)*64 + len(faces)*(24 if light else 192))
         v,f=as_numpy(vertices),as_numpy(faces)
         if light:
@@ -250,6 +251,12 @@ class Audit:
                 if not resolution:
                     raise RuntimeError("Quality preservation requires decoded resolution")
                 stats["surface_guard"]=surface_metrics(self.final_reference,rays,1/float(resolution),
+                    max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
+                    max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
+                    max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
+            if preserve_enabled() and self.remesh_reference is not None and stage in ("F_final_simplify","G_glb"):
+                res=self.report["metadata"].get("decoded_resolution") or self.report["experiments"]["geometry_resolution"]
+                stats["relative_to_remesh"]=surface_metrics(self.remesh_reference,rays,1/float(res),
                     max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
                     max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
                     max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
@@ -317,6 +324,10 @@ class Audit:
                     continue
                 if not self.report["stages"].get(stage,{}).get("surface_guard",{}).get("pass",False):
                     result["failures"].append("surface preservation failed or missing: "+stage)
+                    result["structural_pass"]=False
+            for stage in ("F_final_simplify","G_glb"):
+                if not self.report["stages"].get(stage,{}).get("relative_to_remesh",{}).get("pass",False):
+                    result["failures"].append("remeshed surface preservation failed or missing: "+stage)
                     result["structural_pass"]=False
         if self.report["metadata"].get("params",{}).get("remesh") and "E_remesh" not in self.report["stages"]:
             result["structural_pass"]=False

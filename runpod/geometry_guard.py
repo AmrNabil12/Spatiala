@@ -279,3 +279,11 @@ def validate_native_geometry():
     torch.cuda.synchronize()
     native_guard()
     LOG.info("CuMesh quality-path native API canary PASSED")
+    if __package__:
+        from .direct_remesh import direct_enabled, validate_native_remesh
+    else:
+        from direct_remesh import direct_enabled, validate_native_remesh
+    if direct_enabled():
+        del native,v,f,vv,ff
+        torch.cuda.empty_cache()
+        validate_native_remesh()

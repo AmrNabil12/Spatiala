@@ -65,7 +65,9 @@ def refine_level(coords,offsets,bvh,center,scale,resolution,eps,expand,chunk=Non
     chunk=chunk_rows() if chunk is None else chunk
     if chunk<1:
         raise ValueError("Invalid remesh chunk size")
-    step=max(1,chunk//8) if expand else chunk
+    if expand and chunk<8:
+        raise ValueError("Child refinement requires at least eight query rows")
+    step=chunk//8 if expand else chunk
     cell_size=scale/resolution
     if __package__:
         from .geometry_audit import host_guard
@@ -253,3 +255,25 @@ def direct_remesh(vertices,faces,center,scale,resolution,band=1,project_back=0,v
     check_active_budget()
     LOG.info("Direct remesh result: %d vertices, %d faces",len(out_v),len(out_f))
     return out_v,out_f
+
+
+@torch.no_grad()
+def validate_native_remesh():
+    """Compare stock and bounded remeshing on the installed native backend."""
+    import cumesh
+    import trimesh
+    sample=trimesh.creation.icosphere(subdivisions=2,radius=.25)
+    v=torch.as_tensor(sample.vertices.copy(),dtype=torch.float32,device="cuda")
+    f=torch.as_tensor(sample.faces.copy(),dtype=torch.int32,device="cuda")
+    center=torch.zeros(3,device="cuda")
+    bvh=build_reference(v,f)
+    options=dict(center=center,scale=1.0,resolution=32,band=1.0,project_back=.25,verbose=False,bvh=bvh)
+    expected_v,expected_f=cumesh.remeshing.remesh_narrow_band_dc(v,f,**options)
+    # Force many small chunks in the canary, independent of production chunk size.
+    from unittest.mock import patch
+    with patch.dict(os.environ,{"SPATIALA_REMESH_CHUNK_ROWS":"1024"}):
+        actual_v,actual_f=direct_remesh(v,f,**options)
+    torch.testing.assert_close(actual_v,expected_v,rtol=2e-6,atol=2e-7)
+    if not torch.equal(actual_f,expected_f):
+        raise RuntimeError("Direct remesh parity failed: connectivity changed")
+    LOG.info("Direct remesh native parity PASSED: vertices=%d faces=%d",len(actual_v),len(actual_f))
