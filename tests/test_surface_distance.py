@@ -53,3 +53,30 @@ class SurfaceDistanceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             compare_visible_surfaces(*args,source_distance=lambda p:np.full(len(p),np.nan),
                                      candidate_distance=near,**kw)
+
+
+    def test_conservative_upper_bound_never_queries_or_claims_exact(self):
+        a=np.full((64,64),-np.inf)
+        b=a.copy()
+        a[30:34,30:34]=.2
+        b[30:34,30:34]=.1
+        def unexpected(*args):
+            raise AssertionError("Conservative test must not query")
+        r=compare_visible_surfaces({"pos_z":a},{"pos_z":b},{"pos_z":CAMERAS["pos_z"]},
+            .001,source_distance=unexpected,candidate_distance=unexpected,conservative_only=True)
+        self.assertFalse(r["pass"])
+        self.assertTrue(r["conservative_upper_bound"])
+        self.assertEqual(r["views"]["pos_z"]["reference_to_candidate"]["unmatched"],16)
+        self.assertEqual(r["views"]["pos_z"]["reference_to_candidate"]["triangle_queries"],0)
+
+    def test_both_references_required_and_quarantine_only(self):
+        from runpod.geometry_audit import progression_decision
+        stats={"surface_guard":{"pass":False},"relative_to_remesh":{"pass":False},
+               "distance_review":{"pass":True},"remesh_distance_review":{"pass":True}}
+        self.assertFalse(progression_decision(stats)["pass"])
+        self.assertTrue(progression_decision(stats,review_allowed=True)["pass"])
+        stats["remesh_distance_review"]["pass"]=False
+        self.assertFalse(progression_decision(stats,review_allowed=True)["pass"])
+        stats["relative_to_remesh"]["pass"]=True
+        self.assertTrue(progression_decision(stats,review_allowed=True)["pass"])
+        self.assertFalse(stats["surface_guard"]["pass"])

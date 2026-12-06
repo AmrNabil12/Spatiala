@@ -206,6 +206,8 @@ class Audit:
         self.source_reference=None
         self.review_reference_bvh=None
         self.review_source_face_count=None
+        self.review_remesh_geometry=None
+        self.review_remesh_bvh=None
 
     def save(self):
         publish_json(self.directory/"geometry-quality.json",self.report)
@@ -266,10 +268,8 @@ class Audit:
                     max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
                     max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
             if (self.review_reference_bvh is not None and
-                    (stage.startswith("F_progress_") or stage in ("F_final_simplify","G_glb","F_best_accepted"))
-                    and not stats.get("surface_guard",{}).get("pass",False)
-                    and (not stage.startswith("F_progress_") or stats.get("relative_to_remesh",{}).get("pass",False))):
-                stats["distance_review"]=self.distance_review(rays,v,f)
+                    (stage.startswith("F_progress_") or stage in ("F_final_simplify","G_glb","F_best_accepted"))):
+                self.review_final_stage(stats,rays,v,f)
             self.previous,self.previous_name=rays,stage
         stats["audit_seconds"]=time.monotonic()-started
         self.report["stages"][stage]=stats
@@ -283,6 +283,55 @@ class Audit:
                 from geometry_quality import GeometryQualityError
             raise GeometryQualityError(stage+" failed surface preservation; see geometry-quality.json")
         return stats
+
+    def review_final_stage(self,stats,rays,vertices,faces):
+        """Review both immutable references; retain all strict ray failures."""
+        if os.getenv("SPATIALA_GEOMETRY_GATE")!="1":
+            raise RuntimeError("Final distance review requires quarantine")
+        if __package__:
+            from .surface_distance import (compare_visible_surfaces,CandidateDistances,
+                                           native_distance,build_review_bvh)
+        else:
+            from surface_distance import (compare_visible_surfaces,CandidateDistances,
+                                          native_distance,build_review_bvh)
+        resolution=self.report["metadata"].get("decoded_resolution") or self.report["experiments"]["geometry_resolution"]
+        limits=dict(max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
+                    max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
+                    max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
+        candidate=CandidateDistances(vertices,faces)
+        def original(points):
+            return native_distance(self.review_reference_bvh,points,self.review_source_face_count)
+        def remesh(points):
+            if self.review_remesh_geometry is None:
+                raise RuntimeError("Missing immutable remeshed reference geometry")
+            rv,rf=self.review_remesh_geometry
+            if self.review_remesh_bvh is None:
+                self.review_remesh_bvh=build_review_bvh(rv,rf,"geometry.review_remesh_reference_bvh")
+            return native_distance(self.review_remesh_bvh,points,len(rf))
+        def compare(ref,query):
+            # A passing upper bound needs no additional native BVH build.
+            # A failing upper bound is inconclusive, so resolve every residual.
+            args=(ref,rays,CAMERAS,1/float(resolution))
+            upper=compare_visible_surfaces(*args,source_distance=query,candidate_distance=candidate,
+                                           conservative_only=True,**limits)
+            if upper["pass"]:
+                return upper
+            result=compare_visible_surfaces(*args,source_distance=query,candidate_distance=candidate,**limits)
+            result["point_only_upper_bound_pass"]=False
+            return result
+        try:
+            if not stats.get("relative_to_remesh",{}).get("pass",False):
+                stats["remesh_distance_review"]=compare(self.remesh_reference,remesh)
+            # Do not pay for another comparison on a rejected progressive batch.
+            if (stats.get("relative_to_remesh",{}).get("pass",False)
+                    or stats.get("remesh_distance_review",{}).get("pass",False)
+                    or not self.previous_name
+                    or not stats.get("relative_to_remesh")):
+                if not stats.get("surface_guard",{}).get("pass",False):
+                    stats["distance_review"]=compare(self.source_reference,original)
+            stats["review_candidate_bvh_built"]=candidate.bvh is not None
+        finally:
+            candidate.close()
 
     def distance_review(self,rays,vertices,faces):
         if self.review_reference_bvh is None or self.source_reference is None:
@@ -415,15 +464,21 @@ def progress_result(stage,vertices,faces):
     if a is None or a.remesh_reference is None:
         raise RuntimeError("Missing progressive geometry audit/reference")
     stats=a.capture(stage,vertices,faces)
+    return progression_decision(stats,review_allowed=(a.review_reference_bvh is not None
+                                and os.getenv("SPATIALA_GEOMETRY_GATE")=="1"))
+
+
+def progression_decision(stats,*,review_allowed=False):
     original_ok=stats.get("surface_guard",{}).get("pass",False)
-    distance_ok=(a.review_reference_bvh is not None and
-                 stats.get("distance_review",{}).get("pass",False))
-    return {"pass":bool(stats.get("relative_to_remesh",{}).get("pass",False)
-                        and (original_ok or distance_ok)),
+    remesh_ok=stats.get("relative_to_remesh",{}).get("pass",False)
+    original_3d=review_allowed and stats.get("distance_review",{}).get("pass",False)
+    remesh_3d=review_allowed and stats.get("remesh_distance_review",{}).get("pass",False)
+    return {"pass":bool((original_ok or original_3d) and (remesh_ok or remesh_3d)),
             "relative_to_remesh":stats.get("relative_to_remesh"),
             "relative_to_original":stats.get("surface_guard"),
             "distance_review":stats.get("distance_review"),
-            "review_only":bool(distance_ok and not original_ok)}
+            "remesh_distance_review":stats.get("remesh_distance_review"),
+            "review_only":bool((original_3d and not original_ok) or (remesh_3d and not remesh_ok))}
 
 
 def validate_progress(stage,vertices,faces):
@@ -481,6 +536,13 @@ def measure_remesh_review(stage,vertices,faces,source_bvh,source_face_count):
     try:
         result=a.distance_review(rays,vertices,faces)
         stats["distance_review"]=result
+        if result["pass"]:
+            # The selected candidate is already a private immutable CPU snapshot.
+            # Hold it for lazy E-reference BVH rebuild after UV baking.
+            a.review_remesh_geometry=(np.ascontiguousarray(vertices,dtype=np.float32),
+                                      np.ascontiguousarray(faces,dtype=np.int32))
+            a.review_remesh_geometry[0].setflags(write=False)
+            a.review_remesh_geometry[1].setflags(write=False)
         a.save()
         return result
     finally:
@@ -488,3 +550,10 @@ def measure_remesh_review(stage,vertices,faces,source_bvh,source_face_count):
         if not stats.get("distance_review",{}).get("pass",False):
             a.review_reference_bvh=None
             a.review_source_face_count=None
+
+
+def release_remesh_review_bvh():
+    """Do not carry the extra E-reference native allocation through UV baking."""
+    a=_ACTIVE.get()
+    if a is not None:
+        a.review_remesh_bvh=None

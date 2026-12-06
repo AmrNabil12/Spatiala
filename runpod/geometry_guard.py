@@ -312,12 +312,16 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
     saved=snapshot(mesh)
     cost=cost_start
     ceiling=cost_max
+    batch_limit=batch_steps
+    rejected=None
+    probing=False
+    stop_reason="step_limit"
     steps=rollbacks=batches=0
     history=[]
     while accepted>target and steps<max_steps:
         batches+=1
         n=accepted
-        for _ in range(min(batch_steps,max_steps-steps)):
+        for _ in range(min(batch_limit,max_steps-steps)):
             guard()
             _,new=mesh.cu_mesh.simplify_step(edge_penalty,skinny_penalty,cost,False)
             guard()
@@ -342,11 +346,35 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
             persist({"original_faces":original,"target_faces":target,"actual_faces":accepted,
                      "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":accepted<=target})
             if accepted<=target:
+                stop_reason="target_reached"
                 break
+            if probing:
+                probing=False
+                # A single-step probe at a formerly rejected cost is only
+                # accepted after rechecking both cumulative references.
+                if accepted<old:
+                    rejected=None
+                    ceiling=cost_max
+                    batch_limit=min(batch_steps,2)
+                else:
+                    stop_reason="probe_no_progress"
+                    break
+            elif batch_limit<batch_steps and accepted<old:
+                batch_limit=min(batch_steps,batch_limit*2)
             if (old-accepted)/old<.01:
                 if cost>=ceiling:
-                    break
-                cost=min(ceiling,cost*2)
+                    if rejected is not None and accepted<rejected["faces"] and rollbacks<=max_rollbacks:
+                        cost=rejected["cost"]
+                        ceiling=cost
+                        batch_limit=1
+                        probing=True
+                        history.append({"decision":"probe","faces":accepted,
+                                        "threshold":cost,"batch_steps":1})
+                    else:
+                        stop_reason="cost_ceiling_stagnation"
+                        break
+                else:
+                    cost=min(ceiling,cost*2)
         else:
             rollbacks+=1
             history.append({"batch":batches,"decision":"rollback","rejected_faces":n,
@@ -355,14 +383,22 @@ def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
             guard()
             persist({"original_faces":original,"target_faces":target,"actual_faces":accepted,
                      "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":False})
-            # The next attempt must use a genuinely lower cost. Do not retry
-            # indefinitely or climb back to a known rejected collapse cost.
-            ceiling=min(ceiling,cost/2)
+            # Retry a lower cost and a shorter batch first. A former cost may
+            # only be reprobed after accepted geometry changes, one step at a
+            # time; all trials remain inside the original absolute cost cap.
+            rejected={"cost":cost,"faces":accepted}
+            probing=False
+            ceiling=min(cost_max,cost/2)
             cost=cost/4
+            batch_limit=max(1,batch_limit//2)
             if rollbacks>max_rollbacks or cost<1e-12:
+                stop_reason="rollback_limit" if rollbacks>max_rollbacks else "minimum_cost"
                 break
+    if accepted<=target:
+        stop_reason="target_reached"
     return {"original_faces":original,"target_faces":target,"actual_faces":accepted,
-            "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":accepted<=target}
+            "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":accepted<=target,
+            "stop_reason":stop_reason}
 
 
 def rollback_final_simplify(mesh,target):

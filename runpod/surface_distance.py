@@ -33,7 +33,8 @@ def largest_region(mask):
 
 def compare_visible_surfaces(reference,candidate,cameras,voxel_size,*,
                              source_distance,candidate_distance,
-                             max_voxels=6,max_fraction=.005,max_region=24):
+                             max_voxels=6,max_fraction=.005,max_region=24,
+                             conservative_only=False):
     """For changed rays, require nearby actual geometry in both directions.
 
     An unchanged pixel is itself a witness. Changed hits first search the
@@ -56,14 +57,19 @@ def compare_visible_surfaces(reference,candidate,cameras,voxel_size,*,
         approx,_=tree.query(points,distance_upper_bound=tol)
         needed=~np.isfinite(approx)
         failures=np.zeros(len(points),dtype=bool)
-        if needed.any():
+        if conservative_only:
+            # Treat every point without a visible witness as a failure.
+            # This is an upper bound on unmatched samples, not an estimate.
+            failures[needed]=True
+        elif needed.any():
             d=np.asarray(query(points[needed]),dtype=np.float64).reshape(-1)
             if len(d)!=int(needed.sum()) or not np.isfinite(d).all() or (d<0).any():
                 raise RuntimeError("Invalid native triangle-distance response")
             failures[needed]=d>tol
         bad[mask]=failures
         return bad,{"changed_hits":len(points),"point_witnesses":int((~needed).sum()),
-                    "triangle_queries":int(needed.sum()),"unmatched":int(failures.sum())}
+                    "triangle_queries":0 if conservative_only else int(needed.sum()),
+                    "unmatched":int(failures.sum())}
     for key,cam in cameras.items():
         a,b=reference[key],candidate[key]
         if a.shape!=b.shape:
@@ -87,7 +93,8 @@ def compare_visible_surfaces(reference,candidate,cameras,voxel_size,*,
                      "pass":good}
     return {"pass":bool(result and all(r["pass"] for r in result.values())),
             "tolerance_world":tol,"max_fraction":max_fraction,"max_region_pixels":max_region,
-            "views":result,"scope":"six-view visible samples; both directions; not whole-surface or topology proof"}
+            "views":result,"conservative_upper_bound":bool(conservative_only),
+            "scope":"six-view visible samples; both directions; not whole-surface or topology proof"}
 
 
 def native_distance(bvh,points,face_count,chunk=131072):
@@ -108,14 +115,7 @@ def native_distance(bvh,points,face_count,chunk=131072):
     return np.concatenate(out) if out else np.empty(0,dtype=np.float32)
 
 
-def compare_native(reference,candidate,cameras,voxel_size,source_bvh,source_face_count,
-                   vertices,faces,**limits):
-    """Reuse the original BVH and lazily build one temporary candidate BVH.
-
-    Candidate vertices and faces can be CUDA tensors or host arrays. No
-    native acceleration structure persists beyond this comparison except
-    the already-existing original reference.
-    """
+def build_review_bvh(vertices,faces,stage="geometry.review_candidate_bvh"):
     import cumesh
     if __package__:
         from .geometry_audit import host_guard
@@ -123,23 +123,39 @@ def compare_native(reference,candidate,cameras,voxel_size,source_bvh,source_face
     else:
         from geometry_audit import host_guard
         from device_memory import require_workspace,check_active_budget,mark_profile_stage
-    candidate_bvh=None
-    def reverse(points):
-        nonlocal candidate_bvh
-        if candidate_bvh is None:
-            if len(faces)<=8:
-                raise RuntimeError("Too few faces for native review BVH")
-            host_guard(len(vertices)*32+len(faces)*192)
-            require_workspace(len(faces)*96+1024**3,"review candidate BVH")
-            mark_profile_stage("geometry.review_candidate_bvh")
-            candidate_bvh=cumesh.cuBVH(vertices,faces)
-            check_active_budget()
-        return native_distance(candidate_bvh,points,len(faces))
+    if len(faces)<=8:
+        raise RuntimeError("Too few faces for native review BVH")
+    host_guard(len(vertices)*32+len(faces)*192)
+    require_workspace(len(faces)*96+1024**3,stage)
+    mark_profile_stage(stage)
+    result=cumesh.cuBVH(np.ascontiguousarray(vertices,dtype=np.float32),
+                        np.ascontiguousarray(faces,dtype=np.int32)) if isinstance(vertices,np.ndarray) else cumesh.cuBVH(vertices,faces)
+    check_active_budget()
+    return result
+
+
+class CandidateDistances:
+    """One lazy candidate BVH per checkpoint, shared across both references."""
+    def __init__(self,vertices,faces):
+        self.vertices,self.faces=vertices,faces
+        self.bvh=None
+    def __call__(self,points):
+        if self.bvh is None:
+            self.bvh=build_review_bvh(self.vertices,self.faces)
+        return native_distance(self.bvh,points,len(self.faces))
+    def close(self):
+        self.bvh=None
+
+
+def compare_native(reference,candidate,cameras,voxel_size,source_bvh,source_face_count,
+                   vertices,faces,**limits):
+    """Reuse the original BVH and lazily build one temporary candidate BVH."""
+    distances=CandidateDistances(vertices,faces)
     try:
         result=compare_visible_surfaces(reference,candidate,cameras,voxel_size,
             source_distance=lambda points:native_distance(source_bvh,points,source_face_count),
-            candidate_distance=reverse,**limits)
-        result["candidate_bvh_built"]=candidate_bvh is not None
+            candidate_distance=distances,**limits)
+        result["candidate_bvh_built"]=distances.bvh is not None
         return result
     finally:
-        candidate_bvh=None
+        distances.close()

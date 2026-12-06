@@ -78,6 +78,8 @@ def patch_export(source):
         _av, _af = mesh.read()
         _geometry_capture("F_final_simplify", _av, _af)
         del _av, _af
+    from geometry_audit import release_remesh_review_bvh
+    release_remesh_review_bvh()
     # --- UV Parameterization ---""")
 
 if __name__=="__main__":

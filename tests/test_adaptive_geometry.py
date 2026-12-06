@@ -65,3 +65,23 @@ class AdaptiveGeometryTests(unittest.TestCase):
         self.assertFalse(r["target_reached"])
         self.assertEqual(mesh.num_faces,100)
         self.assertEqual(r["actual_faces"],100)
+
+
+    def test_reprobe_only_after_accepted_progress_and_single_step(self):
+        mesh=FakeNative()
+        def step(edge,skinny,cost,timing):
+            mesh.num_faces-=1
+            return 0,mesh.num_faces
+        mesh.cu_mesh.simplify_step=step
+        mesh.num_faces=1000
+        r=rollback_schedule(mesh,994,snapshot=lambda m:m.num_faces,
+            restore=lambda m,s:setattr(m,"num_faces",s),
+            evaluate=lambda m,b,s:{"pass":b!=2},persist=lambda _:None,
+            cost_start=1e-9,cost_max=2e-9,max_steps=30,max_rollbacks=3,
+            edge_penalty=0,skinny_penalty=0,guard=lambda:None,batch_steps=1)
+        self.assertTrue(r["target_reached"])
+        probes=[x for x in r["history"] if x.get("decision")=="probe"]
+        self.assertTrue(probes)
+        self.assertLess(probes[0]["faces"],999)
+        self.assertEqual(probes[0]["batch_steps"],1)
+        self.assertLessEqual(max(x["threshold"] for x in r["history"] if "threshold" in x),2e-9)
