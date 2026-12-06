@@ -203,6 +203,9 @@ class Audit:
         self.previous_name=None
         self.final_reference=None
         self.remesh_reference=None
+        self.source_reference=None
+        self.review_reference_bvh=None
+        self.review_source_face_count=None
 
     def save(self):
         publish_json(self.directory/"geometry-quality.json",self.report)
@@ -240,6 +243,8 @@ class Audit:
                 stats["ray_changes"]=compare_depth(self.previous,rays)
             if stage=="B_filled":
                 self.final_reference=rays
+            if stage=="D_export_fill":
+                self.source_reference=rays
             if stage=="E_remesh":
                 self.remesh_reference=rays
             if stage=="G_glb" and self.final_reference is not None:
@@ -260,6 +265,11 @@ class Audit:
                     max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
                     max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
                     max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
+            if (self.review_reference_bvh is not None and
+                    (stage.startswith("F_progress_") or stage in ("F_final_simplify","G_glb","F_best_accepted"))
+                    and not stats.get("surface_guard",{}).get("pass",False)
+                    and (not stage.startswith("F_progress_") or stats.get("relative_to_remesh",{}).get("pass",False))):
+                stats["distance_review"]=self.distance_review(rays,v,f)
             self.previous,self.previous_name=rays,stage
         stats["audit_seconds"]=time.monotonic()-started
         self.report["stages"][stage]=stats
@@ -273,6 +283,20 @@ class Audit:
                 from geometry_quality import GeometryQualityError
             raise GeometryQualityError(stage+" failed surface preservation; see geometry-quality.json")
         return stats
+
+    def distance_review(self,rays,vertices,faces):
+        if self.review_reference_bvh is None or self.source_reference is None:
+            raise RuntimeError("Missing review source BVH")
+        if __package__:
+            from .surface_distance import compare_native
+        else:
+            from surface_distance import compare_native
+        resolution=self.report["metadata"].get("decoded_resolution") or self.report["experiments"]["geometry_resolution"]
+        return compare_native(self.source_reference,rays,CAMERAS,1/float(resolution),
+            self.review_reference_bvh,self.review_source_face_count,vertices,faces,
+            max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
+            max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
+            max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
 
     def checkpoint(self,mesh,params):
         if os.getenv("SPATIALA_GEOMETRY_CHECKPOINT")!="1":
@@ -391,10 +415,15 @@ def progress_result(stage,vertices,faces):
     if a is None or a.remesh_reference is None:
         raise RuntimeError("Missing progressive geometry audit/reference")
     stats=a.capture(stage,vertices,faces)
+    original_ok=stats.get("surface_guard",{}).get("pass",False)
+    distance_ok=(a.review_reference_bvh is not None and
+                 stats.get("distance_review",{}).get("pass",False))
     return {"pass":bool(stats.get("relative_to_remesh",{}).get("pass",False)
-                        and stats.get("surface_guard",{}).get("pass",False)),
+                        and (original_ok or distance_ok)),
             "relative_to_remesh":stats.get("relative_to_remesh"),
-            "relative_to_original":stats.get("surface_guard")}
+            "relative_to_original":stats.get("surface_guard"),
+            "distance_review":stats.get("distance_review"),
+            "review_only":bool(distance_ok and not original_ok)}
 
 
 def validate_progress(stage,vertices,faces):
@@ -407,7 +436,7 @@ def validate_progress(stage,vertices,faces):
         raise GeometryQualityError(stage+" lost surface during final simplification")
 
 
-def accept_remesh_candidate(stage):
+def accept_remesh_candidate(stage,*,review_only=False):
     """Promote an already measured passing candidate without a second raster."""
     import copy
     a=_ACTIVE.get()
@@ -415,7 +444,11 @@ def accept_remesh_candidate(stage):
         raise RuntimeError("Invalid remesh candidate promotion")
     stats=a.report["stages"][stage]
     if not stats.get("surface_guard",{}).get("pass",False):
-        raise RuntimeError("Cannot promote a failed remesh candidate")
+        if not (review_only and os.getenv("SPATIALA_GEOMETRY_GATE")=="1"
+                and a.review_reference_bvh is not None
+                and stats.get("distance_review",{}).get("pass",False)):
+            raise RuntimeError("Cannot promote a failed remesh candidate")
+        a.report["experiments"]["distance_review_only"]=True
     filename=stats["raster_file"]
     with np.load(a.directory/filename,allow_pickle=False) as data:
         rays={k:data[k] for k in data.files}
@@ -425,3 +458,33 @@ def accept_remesh_candidate(stage):
     a.report["stages"]["E_remesh"]["candidate_stage"]=stage
     a.save()
 
+
+
+def measure_remesh_review(stage,vertices,faces,source_bvh,source_face_count):
+    """Only enable alternative evidence for a quarantined candidate.
+
+    Require identical B and D depth samples, so comparing against the
+    cleaned source cannot silently compound a previous surface error.
+    """
+    a=_ACTIVE.get()
+    if a is None or os.getenv("SPATIALA_GEOMETRY_GATE")!="1":
+        raise RuntimeError("Distance review requires the strict quarantine gate")
+    if a.source_reference is None or a.final_reference is None:
+        raise RuntimeError("Missing B or D reference")
+    if any(not np.array_equal(a.source_reference[k],a.final_reference[k]) for k in CAMERAS):
+        raise RuntimeError("B/D visible reference changed; cannot substitute cleaned source for review")
+    stats=a.report["stages"][stage]
+    with np.load(a.directory/stats["raster_file"],allow_pickle=False) as data:
+        rays={k:data[k] for k in data.files}
+    a.review_reference_bvh=source_bvh
+    a.review_source_face_count=source_face_count
+    try:
+        result=a.distance_review(rays,vertices,faces)
+        stats["distance_review"]=result
+        a.save()
+        return result
+    finally:
+        # Keep the original BVH only for an explicitly selected review path.
+        if not stats.get("distance_review",{}).get("pass",False):
+            a.review_reference_bvh=None
+            a.review_source_face_count=None

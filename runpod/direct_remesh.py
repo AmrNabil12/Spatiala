@@ -342,6 +342,11 @@ def guarded_remesh(vertices,faces,center,scale,resolution,band=1,project_back=0,
         "SPATIALA_REMESH_BAND_RATIOS","0.75",0.5,1,2)))
     history=[]
     attempt=0
+    review_enabled=os.getenv("SPATIALA_GEOMETRY_DISTANCE_REVIEW")=="1"
+    if review_enabled and os.getenv("SPATIALA_GEOMETRY_GATE")!="1":
+        raise RuntimeError("Distance review requires quarantine gate")
+    best=None
+    best_score=None
     for ratio in ratios:
         actual_band=band*ratio
         actual_scale=scale*(resolution+3*actual_band)/(resolution+3*band)
@@ -371,9 +376,42 @@ def guarded_remesh(vertices,faces,center,scale,resolution,band=1,project_back=0,
                 record("selected_remesh",history[-1])
                 accept_remesh_candidate(name)
                 return candidate,out_faces
+            if review_enabled and stats.get("surface_guard",{}).get("views"):
+                views=list(stats["surface_guard"]["views"].values())
+                # Prefer the smallest worst-view error, then total changes.
+                score=(max(x["changed_fraction"] for x in views),
+                       sum(x["inward_or_missing"]+x["outward_or_new"] for x in views))
+                if best_score is None or score<best_score:
+                    if __package__:
+                        from .geometry_audit import host_guard
+                    else:
+                        from geometry_audit import host_guard
+                    best=None
+                    host_guard(candidate.numel()*candidate.element_size()+out_faces.numel()*out_faces.element_size())
+                    best=(candidate.detach().cpu().clone(),out_faces.detach().cpu().clone(),dict(history[-1]))
+                    best_score=score
             del candidate
             check_active_budget()
         del base,out_faces,targets
         if vertices.is_cuda:
             torch.cuda.empty_cache()
+    if best is not None:
+        if __package__:
+            from .geometry_audit import measure_remesh_review
+        else:
+            from geometry_audit import measure_remesh_review
+        cv,cf,info=best
+        result=measure_remesh_review(info["stage"],cv.numpy(),cf.numpy(),bvh,len(faces))
+        record("best_distance_review",{"stage":info["stage"],"band":info["band"],
+               "project_back":info["project_back"],"result":result})
+        LOG.info("Best remesh candidate %s bidirectional 3D review pass=%s",info["stage"],result["pass"])
+        if result["pass"]:
+            check_device(vertices,cv.numel()*cv.element_size()+cf.numel()*cf.element_size(),
+                         "restore selected review candidate")
+            out_v,out_f=cv.to(vertices.device),cf.to(faces.device)
+            info["review_only"]=True
+            info["distance_review"]=result
+            record("selected_remesh",info)
+            accept_remesh_candidate(info["stage"],review_only=True)
+            return out_v,out_f
     raise GeometryQualityError("No bounded remesh candidate preserved the original surface; see E_candidate depth reports")
