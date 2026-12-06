@@ -92,9 +92,16 @@ RUN git clone --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/CuMesh
     pip install /tmp/CuMesh --no-build-isolation && \
     rm -rf /tmp/CuMesh
 
+# Preserve native arithmetic and release two completed workspace tensors before
+# valid_signal allocations. Pin the inspected dependency source; do not switch
+# to the alternate inference-only convolution path.
+COPY runpod/flex_gemm_workspace.py /tmp/flex_gemm_workspace.py
 RUN git clone --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/FlexGEMM && \
+    git -C /tmp/FlexGEMM checkout 6dd94a859c26ee8246888502eada3dd8ad85532e && \
+    git -C /tmp/FlexGEMM submodule update --init --recursive && \
+    python /tmp/flex_gemm_workspace.py /tmp/FlexGEMM/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.cu && \
     pip install /tmp/FlexGEMM --no-build-isolation && \
-    rm -rf /tmp/FlexGEMM
+    rm -rf /tmp/FlexGEMM /tmp/flex_gemm_workspace.py
 
 # Compile o-voxel independently of TRELLIS Python and material-patch changes.
 # CuMesh/FlexGEMM and the other requirements are already installed above.
