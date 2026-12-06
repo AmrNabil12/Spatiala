@@ -334,7 +334,12 @@ def session(directory,metadata,headroom):
     try:
         yield a
     except Exception as exc:
-        a.report.update(status="AUDIT_FAILED",error=str(exc)[:2000])
+        if __package__:
+            from .geometry_quality import GeometryQualityError
+        else:
+            from geometry_quality import GeometryQualityError
+        a.report.update(status="FAILED_QUALITY" if isinstance(exc,GeometryQualityError) else "AUDIT_FAILED",
+                        error=str(exc)[:2000])
         a.save()
         raise
     finally:

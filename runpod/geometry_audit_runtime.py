@@ -20,10 +20,19 @@ def patch_pipeline(source):
 def patch_export(source):
     source=once(source,"    # Build BVH for the current mesh to guide remeshing",
         """    from geometry_audit import capture as _geometry_capture
+    from geometry_guard import enabled as _preserve_geometry, native_guard as _geometry_budget
     _geometry_capture("D_export_fill", vertices, faces)
+    if _preserve_geometry():
+        torch.cuda.empty_cache()
+        _geometry_budget()
     # Build BVH for the current mesh to guide remeshing""")
+    source=once(source,'    bvh = cumesh.cuBVH(vertices, faces)',"""    bvh = cumesh.cuBVH(vertices, faces)
+    if _preserve_geometry():
+        _geometry_budget()""")
     source=once(source,'        if verbose:\n            print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")',
-        """        from geometry_audit import enabled as _geometry_enabled
+        """        if _preserve_geometry():
+            _geometry_budget()
+        from geometry_audit import enabled as _geometry_enabled
         if _geometry_enabled():
             _av, _af = mesh.read()
             _geometry_capture("E_remesh", _av, _af)

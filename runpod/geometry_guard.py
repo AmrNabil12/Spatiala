@@ -105,7 +105,7 @@ def exact_cleanup(vertices, faces):
     if not len(f):
         raise GeometryQualityError("Cleanup removed all triangles")
     result=(np.ascontiguousarray(u[used]),np.searchsorted(used,f).astype(np.int32))
-    return *result, {"exact_welded_vertices":len(v)-len(u),"removed_degenerate":degenerate,
+    return result[0], result[1], {"exact_welded_vertices":len(v)-len(u),"removed_degenerate":degenerate,
                      "removed_duplicate":int(duplicate),"remaining_faces":len(f)}
 
 
@@ -158,7 +158,8 @@ def simplify_candidate(mesh,target,stage):
         from geometry_audit import record
     report=capped_simplify(mesh,target,
         cost_start=setting("SPATIALA_GEOMETRY_COST_START",1e-9,float,1e-12,1e-5),
-        cost_max=setting("SPATIALA_GEOMETRY_COST_MAX",1e-8,float,1e-12,1e-5),
+        cost_max=(setting("SPATIALA_GEOMETRY_FINAL_COST_MAX",1e-6,float,1e-12,1e-5)
+                  if stage=="final" else setting("SPATIALA_GEOMETRY_COST_MAX",1e-8,float,1e-12,1e-5)),
         max_steps=setting("SPATIALA_GEOMETRY_MAX_STEPS",256,int,1,1024),
         edge_penalty=setting("SPATIALA_GEOMETRY_EDGE_PENALTY",.05,float,0,1),
         skinny_penalty=setting("SPATIALA_GEOMETRY_SKINNY_PENALTY",.005,float,0,1))
@@ -166,6 +167,14 @@ def simplify_candidate(mesh,target,stage):
     LOG.info("Quality simplification %s: %d -> %d faces, target=%d, max_cost=%g",
              stage,report["original_faces"],report["actual_faces"],target,report["max_cost"])
     if not report["target_reached"]:
+        # Save the failed mesh's depth signature without reporting completion.
+        if __package__:
+            from .geometry_audit import capture
+        else:
+            from geometry_audit import capture
+        v,f=mesh.read()
+        capture("C_cost_cap_candidate" if stage=="initial" else "F_cost_cap_candidate",v,f)
+        del v,f
         raise GeometryQualityError(f"{stage}: cost cap reached at {report['actual_faces']} faces; target={target}; not increasing cost")
     return report
 
