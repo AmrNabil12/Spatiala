@@ -1,8 +1,8 @@
 """Optional memory-only inference changes; no new numerical processing.
 
-The native full-tensor convolution uses its existing forward-only cache when
-the decoder's parameters do not require gradients. Whole decoded mesh tensors
-are kept on the host while the independent texture decoder executes.
+Preserve the accepted d6e02cd gradient flags and native convolution path.
+Only move inactive complete tensors or release storage after its last read.
+No replacement convolution, changed precision, sampling or geometry math.
 """
 import logging
 import os
@@ -30,66 +30,6 @@ def restore_meshes(meshes, devices):
     result = [m.to(device) for m, device in zip(meshes, devices)]
     LOG.info("Memory-only: decoded shape mesh restored to original devices")
     return result
-
-
-def validate_native_forward_cache():
-    """Exact native forward-cache and output canary. No spatial partitioning.
-
-    The same full input, weights, hash ratio, algorithm and dilation are used.
-    Fail before model weights are loaded if the installed backend disagrees.
-    This small fixture cannot certify every full-resolution geometry.
-    """
-    import torch
-    import flex_gemm
-    from flex_gemm.ops.spconv import sparse_submanifold_conv3d
-    from trellis2.modules.sparse.conv import config
-
-    flex_gemm.ops.spconv.set_algorithm(config.FLEX_GEMM_ALGO)
-    flex_gemm.ops.spconv.set_hashmap_ratio(config.FLEX_GEMM_HASHMAP_RATIO)
-    rng = torch.Generator(device="cuda").manual_seed(42)
-    coords = torch.cartesian_prod(torch.arange(2), torch.arange(12),
-                                  torch.arange(8), torch.arange(6)).int().cuda()
-    # Sparse holes and non-lexicographic order, preserving contiguous batches.
-    groups = []
-    for batch in range(2):
-        part = coords[coords[:, 0] == batch]
-        groups.append(part[torch.randperm(len(part), generator=rng, device="cuda")[:450]])
-    coords = torch.cat(groups).contiguous()
-    with torch.no_grad():
-        for channels in (32, 64):
-            feats = torch.randn(len(coords), channels, device="cuda", dtype=torch.float16, generator=rng)
-            weight = (torch.randn(channels, 3, 3, 3, channels, device="cuda",
-                                  dtype=torch.float16, generator=rng) * .05).requires_grad_()
-            bias = (torch.randn(channels, device="cuda", dtype=torch.float16, generator=rng) * .05).requires_grad_()
-            shape = torch.Size([2, channels, 12, 8, 6])
-            for dilation in ((1, 1, 1), (2, 1, 1)):
-                expected, old = sparse_submanifold_conv3d(
-                    feats, coords, shape, weight, bias, None, dilation)
-                actual, new = sparse_submanifold_conv3d(
-                    feats, coords, shape, weight.detach(), bias.detach(), None, dilation)
-                for key in ("neighbor_map", "gray_code", "sorted_idx"):
-                    a = getattr(old, key)
-                    b = getattr(new, key)
-                    if a.shape != b.shape or a.dtype != b.dtype or not torch.equal(
-                            a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)):
-                        raise RuntimeError("Memory-only native cache differs: " + key)
-                if any(hasattr(new, key) for key in ("valid_signal_i", "valid_signal_o", "valid_signal_seg")):
-                    raise RuntimeError("Memory-only native cache still allocates backward-only arrays")
-                if not torch.equal(expected.contiguous().view(torch.uint8),
-                                   actual.contiguous().view(torch.uint8)):
-                    raise RuntimeError("Memory-only native full convolution output is not bit-identical")
-                # Verify the same cache can be used again without changing results.
-                expected2, _ = sparse_submanifold_conv3d(
-                    feats, coords, shape, weight, bias, old, dilation)
-                actual2, _ = sparse_submanifold_conv3d(
-                    feats, coords, shape, weight.detach(), bias.detach(), new, dilation)
-                if not torch.equal(expected2.contiguous().view(torch.uint8),
-                                   actual2.contiguous().view(torch.uint8)):
-                    raise RuntimeError("Memory-only native cached convolution differs")
-                del expected, actual, expected2, actual2, old, new, _
-                LOG.info("Memory-only native parity: channels=%d dilation=%s exact", channels, dilation)
-    torch.cuda.synchronize()
-    LOG.info("Memory-only native full-tensor forward/cache parity PASSED")
 
 
 # The stock pipeline file is SHA-verified by Docker before the existing CuMesh
@@ -120,7 +60,132 @@ def patched_pipeline(source):
     return result
 
 
+
+# This is a private cache owned by the native backend. Its backward-only
+# tensors have no readers during this inference call. Preserve all forward
+# data and the original native cache construction; never detach weights.
+BACKWARD_FIELDS = ("valid_signal_i", "valid_signal_o", "valid_signal_seg")
+
+
+def release_backward_workspace(tensor):
+    """Release only unused backward arrays after the last convolution at a scale.
+
+    The native forward path uses neighbor_map, sorted_idx and the forward
+    valid-kernel callbacks, not these three backward indexing arrays.
+    The entire forward cache and all subdivision/coordinate data stay intact.
+    """
+    import torch
+    if not enabled() or torch.is_grad_enabled() or not tensor.feats.is_cuda:
+        return 0
+    released = 0
+    for key, cache in tensor.get_spatial_cache().items():
+        if not key.startswith("SubMConv3d_neighbor_cache_"):
+            continue
+        if type(cache).__name__ != "SubMConv3dNeighborCache" or not type(cache).__module__.startswith("flex_gemm."):
+            continue
+        for field in BACKWARD_FIELDS:
+            value = getattr(cache, field, None)
+            if isinstance(value, torch.Tensor) and value.is_cuda:
+                released += value.numel() * value.element_size()
+                delattr(cache, field)
+        # No other fields are replaced, deleted, moved or recomputed.
+    if released:
+        LOG.info("Memory-only: released %d bytes of unused native backward indexing", released)
+    return released
+
+
+def offload_residual(x):
+    """The expanded residual is not read during norm2, SiLU or conv2.
+
+    Move features only; preserve coordinates, shape, cache and dtype.
+    The caller replaces its local tensor reference immediately. Blocking
+    copies ensure the original bytes are available before use.
+    """
+    import torch
+    if not enabled() or torch.is_grad_enabled() or not x.feats.is_cuda:
+        return x, None
+    if x.feats.numel() * x.feats.element_size() < 512 * 1024**2:
+        return x, None
+    device = x.feats.device
+    host = x.replace(x.feats.to("cpu"))
+    LOG.info("Memory-only: offloaded idle residual %d bytes", host.feats.numel() * host.feats.element_size())
+    return host, device
+
+
+def restore_residual(x, device):
+    return x if device is None else x.replace(x.feats.to(device))
+
+
+C2S_CLASS = "class SparseResBlockC2S3d(nn.Module):"
+C2S_END = "class SparseConvNeXtBlock3d(nn.Module):"
+C2S_ANCHOR = """        h = self.conv1(h)
+        subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None
+        h = self.updown(h, subdiv_binarized)
+        x = self.updown(x, subdiv_binarized)
+        h = h.replace(self.norm2(h.feats))
+        h = h.replace(F.silu(h.feats))
+        h = self.conv2(h)
+        h = h + self.skip_connection(x)
+"""
+C2S_REPLACEMENT = """        h = self.conv1(h)
+        from memory_only import release_backward_workspace, offload_residual, restore_residual
+        if not self.training:
+            release_backward_workspace(h)
+        subdiv_binarized = subdiv.replace(subdiv.feats > 0) if subdiv is not None else None
+        h = self.updown(h, subdiv_binarized)
+        x = self.updown(x, subdiv_binarized)
+        residual_device = None
+        if not self.training:
+            x, residual_device = offload_residual(x)
+        h = h.replace(self.norm2(h.feats))
+        h = h.replace(F.silu(h.feats))
+        h = self.conv2(h)
+        if not self.training:
+            release_backward_workspace(h)
+        x = restore_residual(x, residual_device)
+        h = h + self.skip_connection(x)
+"""
+
+
+def patched_decoder(source):
+    if source.count(C2S_CLASS) != 1 or source.count(C2S_END) != 1:
+        raise ValueError("Unexpected baseline decoder classes")
+    start = source.index(C2S_CLASS)
+    end = source.index(C2S_END, start)
+    body = source[start:end]
+    if body.count(C2S_ANCHOR) != 1:
+        raise ValueError("Unexpected baseline C2S source; refusing memory-only patch")
+    result = source[:start] + body.replace(C2S_ANCHOR, C2S_REPLACEMENT, 1) + source[end:]
+    compile(result, "sparse_unet_vae.py", "exec")
+    return result
+
+
+def verify_native_contract():
+    """Build-time source check, without importing CUDA-initializing modules.
+
+    If the installed native Python forward starts referring to any backward
+    field, refuse the build. Do not silently modify an unknown runtime.
+    """
+    import ast
+    from importlib.metadata import distribution
+    path = Path(distribution("flex_gemm").locate_file("flex_gemm/ops/spconv/submanifold_conv3d.py"))
+    tree = ast.parse(path.read_text())
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SubMConv3dFunction")
+    methods = {node.name: node for node in cls.body if isinstance(node, ast.FunctionDef)}
+    for name in ("forward", "_sparse_submanifold_conv_forward"):
+        for node in ast.walk(methods[name]):
+            if (isinstance(node, ast.Constant) and node.value in BACKWARD_FIELDS
+                    or isinstance(node, ast.Attribute) and node.attr in BACKWARD_FIELDS):
+                raise ValueError("Native forward reads backward workspace; refuse memory-only patch")
+    backward = ast.unparse(methods["_sparse_submanifold_conv_backward"])
+    if not all(field in backward for field in BACKWARD_FIELDS):
+        raise ValueError("Unexpected native backward cache contract")
+
+
 if __name__ == "__main__":
     import sys
     path = Path(sys.argv[1])
+    decoder = Path(sys.argv[2])
+    verify_native_contract()
     path.write_text(patched_pipeline(path.read_text()))
+    decoder.write_text(patched_decoder(decoder.read_text()))

@@ -198,15 +198,6 @@ class Trellis2Engine:
             pipeline = Trellis2ImageTo3DPipeline.from_pretrained(self.model_id)
             # FlexGEMM reads ctx.needs_input_grad even inside the pipeline's no_grad forward.
             pipeline.models["tex_slat_decoder"].requires_grad_(False)
-            # Opt-in: use the same inference-only cache policy for the shape decoder.
-            # Do not change any convolution, sampler, precision or geometry operation.
-            if __package__:
-                from .memory_only import enabled
-            else:
-                from memory_only import enabled
-            if enabled():
-                pipeline.models["shape_slat_decoder"].requires_grad_(False)
-                log.info("Memory-only: shape decoder uses inference-only gradients policy")
             self.low_vram = pipeline.low_vram
             self.stage = "moving_to_cuda"
             pipeline.cuda()

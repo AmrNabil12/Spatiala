@@ -128,7 +128,7 @@ RUN cd /opt/TRELLIS.2 && \
     echo "e2addfca672354284b23d1541a8f49228d5a727d49220fcb8512cca2cdd38ce9  trellis2/pipelines/trellis2_image_to_3d.py" | sha256sum -c - && \
     git apply /app/cumesh-cache.patch
 COPY --link runpod/memory_only.py /app/
-RUN python /app/memory_only.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_to_3d.py
+RUN python /app/memory_only.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_to_3d.py /opt/TRELLIS.2/trellis2/models/sc_vaes/sparse_unet_vae.py
 COPY --link runpod/material_support.py runpod/texture_padding.py runpod/texture-padding.patch /app/
 RUN cd /usr/local/lib/python3.10/dist-packages && \
     echo "ef51a1ba0f2748ffb4c265b47d382cee956f23c6a52d0f3587e6d8beccb7e54a  o_voxel/postprocess.py" | sha256sum -c - && \

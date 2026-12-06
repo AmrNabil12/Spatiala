@@ -55,7 +55,7 @@ class ExportQualityTests(unittest.TestCase):
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {"SPATIALA_MEMORY_ONLY": "1"}):
             engine._load_worker()
         self.assertEqual(engine.status, "ready")
-        self.assertFalse(any(p.requires_grad for p in shape.parameters()))
+        self.assertTrue(all(p.requires_grad for p in shape.parameters()))
         with torch.no_grad():
             self.assertTrue(torch.equal(shape_reference.view(torch.uint8), shape(features).view(torch.uint8)))
 
