@@ -103,7 +103,7 @@ class QueueWorker:
                                 audit.glb(directory / 'generation.tmp.glb')
                     if audit is not None:
                         result_quality = audit.finish(monitor.report if monitor is not None else None)
-                        if os.getenv('SPATIALA_GEOMETRY_GATE') == '1':
+                        if not result_quality['structural_pass'] or os.getenv('SPATIALA_GEOMETRY_GATE') == '1':
                             os.replace(directory / 'generation.tmp.glb', directory / 'review.glb')
                             enforce(result_quality)
                     artifact = store.publish_glb(job_id, attempt, directory / 'generation.tmp.glb')

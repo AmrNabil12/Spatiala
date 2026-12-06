@@ -65,7 +65,7 @@ def as_numpy(a):
 
 
 def digest(a):
-    return hashlib.sha256(memoryview(np.ascontiguousarray(a)).cast("B")).hexdigest()
+    return hashlib.sha256(memoryview(np.ascontiguousarray(a).reshape(-1)).cast("B")).hexdigest()
 
 
 def topology(vertices, faces, *, weld=False, full=False):
@@ -208,6 +208,7 @@ class Audit:
         if stage in self.report["stages"]:
             raise RuntimeError("Unexpected duplicate audit stage "+stage)
         started=time.monotonic()
+        host_guard(len(vertices)*64 + len(faces)*192)
         v,f=as_numpy(vertices),as_numpy(faces)
         stats,v,f=topology(v,f,weld=weld,full=stage in ("F_final_simplify","G_glb"))
         stats["raster_file"]=None
@@ -279,7 +280,7 @@ class Audit:
         if self.report["metadata"].get("params",{}).get("remesh") and "E_remesh" not in self.report["stages"]:
             result["structural_pass"]=False
             result["failures"].append("missing E_remesh")
-        self.report.update(result,status="REVIEW_REQUIRED",device_memory=device_report)
+        self.report.update(result,status="REVIEW_REQUIRED" if result["structural_pass"] else "FAILED_QUALITY",device_memory=device_report)
         self.save()
         return result
 

@@ -54,6 +54,11 @@ class GeometryAuditTests(unittest.TestCase):
         self.assertEqual(compare_depth(a,a)["pos_z"]["lost_hits"],0)
         self.assertGreater(compare_depth(a,b)["pos_z"]["lost_hits"],0)
 
+    def test_empty_mesh(self):
+        s,_,_=topology(V[:0],F[:0],full=True)
+        self.assertEqual(s["faces"],0)
+        self.assertEqual(s["boundary_edges"],0)
+
     def test_gate_requires_review_even_when_closed(self):
         stages={k:{} for k in ("A_raw","B_filled","C_initial_simplify","D_export_fill","F_final_simplify")}
         stages["G_glb"]=topology(V,F,full=True)[0]

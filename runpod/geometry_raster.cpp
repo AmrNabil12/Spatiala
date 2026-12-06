@@ -22,10 +22,10 @@ extern "C" int spatiala_depth(const float* v, int64_t nv, const int32_t* f,
         if(!std::isfinite(p[0]+p[1]+p[2]+q[0]+q[1]+q[2]+r[0]+r[1]+r[2]))return 2;
         double den=(q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0]);
         if(den==0)continue;
-        int x0=int(std::max(0.0,std::ceil(std::min({p[0],q[0],r[0]}))));
-        int x1=int(std::min(double(n-1),std::floor(std::max({p[0],q[0],r[0]}))));
-        int y0=int(std::max(0.0,std::ceil(std::min({p[1],q[1],r[1]}))));
-        int y1=int(std::min(double(n-1),std::floor(std::max({p[1],q[1],r[1]}))));
+        int x0=int(std::clamp(std::ceil(std::min({p[0],q[0],r[0]})),0.0,double(n)));
+        int x1=int(std::clamp(std::floor(std::max({p[0],q[0],r[0]})),-1.0,double(n-1)));
+        int y0=int(std::clamp(std::ceil(std::min({p[1],q[1],r[1]})),0.0,double(n)));
+        int y1=int(std::clamp(std::floor(std::max({p[1],q[1],r[1]})),-1.0,double(n-1)));
         if(x0>x1||y0>y1)continue;
         for(int y=y0;y<=y1;y++)for(int x=x0;x<=x1;x++){
             double u=((x-p[0])*(r[1]-p[1])-(y-p[1])*(r[0]-p[0]))/den;
