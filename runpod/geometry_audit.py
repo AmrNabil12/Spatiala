@@ -214,7 +214,7 @@ class Audit:
         # Huge early meshes need first-hit surface evidence, not repeated
         # multi-hundred-million edge sorts. Final checks remain exhaustive.
         light=(os.getenv("SPATIALA_GEOMETRY_AUDIT_LEVEL")=="surface"
-               and (len(faces)>20_000_000 or stage.startswith("F_progress_"))
+               and (len(faces)>20_000_000 or stage.startswith(("F_progress_","E_candidate_")))
                and stage not in ("F_final_simplify","G_glb"))
         host_guard(len(vertices)*64 + len(faces)*(24 if light else 192))
         v,f=as_numpy(vertices),as_numpy(faces)
@@ -254,7 +254,7 @@ class Audit:
                     max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
                     max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
                     max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
-            if preserve_enabled() and self.remesh_reference is not None and stage in ("F_final_simplify","G_glb"):
+            if preserve_enabled() and self.remesh_reference is not None and (stage in ("F_final_simplify","G_glb") or stage.startswith("F_progress_")):
                 res=self.report["metadata"].get("decoded_resolution") or self.report["experiments"]["geometry_resolution"]
                 stats["relative_to_remesh"]=surface_metrics(self.remesh_reference,rays,1/float(res),
                     max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
@@ -272,6 +272,7 @@ class Audit:
             else:
                 from geometry_quality import GeometryQualityError
             raise GeometryQualityError(stage+" failed surface preservation; see geometry-quality.json")
+        return stats
 
     def checkpoint(self,mesh,params):
         if os.getenv("SPATIALA_GEOMETRY_CHECKPOINT")!="1":
@@ -363,7 +364,8 @@ def session(directory,metadata,headroom):
 def capture(stage,vertices,faces):
     a=_ACTIVE.get()
     if a is not None:
-        a.capture(stage,vertices,faces)
+        return a.capture(stage,vertices,faces)
+    return None
 
 
 def checkpoint(mesh,params):
@@ -383,27 +385,43 @@ def record(name,value):
         a.save()
 
 
-def validate_progress(stage,vertices,faces):
-    """Compare final collapse checkpoints with the remeshed reference.
-    Preserve a separate cumulative reference; no drift through pairwise checks.
-    """
+def progress_result(stage,vertices,faces):
+    """Cumulative checks against both references, never a moving baseline."""
     a=_ACTIVE.get()
-    if a is None:
-        raise RuntimeError("Missing progressive geometry audit")
-    if a.remesh_reference is None:
-        raise RuntimeError("Missing remeshed reference for progressive simplification")
-    a.capture(stage,vertices,faces)
-    with np.load(a.directory/(stage+"-depth.npz"),allow_pickle=False) as data:
-        res=a.report["experiments"]["geometry_resolution"]
-        result=surface_metrics(a.remesh_reference,data,1/float(res),
-            max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
-            max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
-            max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
-    a.report["stages"][stage]["relative_to_remesh"]=result
-    a.save()
+    if a is None or a.remesh_reference is None:
+        raise RuntimeError("Missing progressive geometry audit/reference")
+    stats=a.capture(stage,vertices,faces)
+    return {"pass":bool(stats.get("relative_to_remesh",{}).get("pass",False)
+                        and stats.get("surface_guard",{}).get("pass",False)),
+            "relative_to_remesh":stats.get("relative_to_remesh"),
+            "relative_to_original":stats.get("surface_guard")}
+
+
+def validate_progress(stage,vertices,faces):
+    result=progress_result(stage,vertices,faces)
     if not result["pass"]:
         if __package__:
             from .geometry_quality import GeometryQualityError
         else:
             from geometry_quality import GeometryQualityError
         raise GeometryQualityError(stage+" lost surface during final simplification")
+
+
+def accept_remesh_candidate(stage):
+    """Promote an already measured passing candidate without a second raster."""
+    import copy
+    a=_ACTIVE.get()
+    if a is None or "E_remesh" in a.report["stages"]:
+        raise RuntimeError("Invalid remesh candidate promotion")
+    stats=a.report["stages"][stage]
+    if not stats.get("surface_guard",{}).get("pass",False):
+        raise RuntimeError("Cannot promote a failed remesh candidate")
+    filename=stats["raster_file"]
+    with np.load(a.directory/filename,allow_pickle=False) as data:
+        rays={k:data[k] for k in data.files}
+    a.remesh_reference=rays
+    a.previous,a.previous_name=rays,"E_remesh"
+    a.report["stages"]["E_remesh"]=copy.deepcopy(stats)
+    a.report["stages"]["E_remesh"]["candidate_stage"]=stage
+    a.save()
+

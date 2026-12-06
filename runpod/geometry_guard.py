@@ -154,6 +154,13 @@ def capped_simplify(mesh,target,*,cost_start=1e-9,cost_max=1e-8,max_steps=256,ed
 
 
 def simplify_candidate(mesh,target,stage):
+    if stage=="final":
+        if __package__:
+            from .direct_remesh import direct_enabled
+        else:
+            from direct_remesh import direct_enabled
+        if direct_enabled():
+            return rollback_final_simplify(mesh,target)
     if __package__:
         from .geometry_audit import record
     else:
@@ -287,3 +294,125 @@ def validate_native_geometry():
         del native,v,f,vv,ff
         torch.cuda.empty_cache()
         validate_native_remesh()
+
+
+def rollback_schedule(mesh,target,*,snapshot,restore,evaluate,persist,
+                      cost_start,cost_max,max_steps,max_rollbacks,
+                      edge_penalty,skinny_penalty,guard=native_guard,
+                      batch_fraction=.10,batch_steps=12):
+    """Transactional native collapse batches with a CPU last-good checkpoint.
+
+    Rejected geometry is never the starting point of another batch.
+    Keep the accepted geometry, cumulative reference and original face target.
+    No implicit face-target increase, tolerance increase or cap escalation.
+    """
+    if not 0<cost_start<=cost_max or target<1 or max_steps<1 or max_rollbacks<0 or not 0<batch_fraction<1 or batch_steps<1:
+        raise ValueError("Invalid rollback simplification schedule")
+    original=accepted=int(mesh.num_faces)
+    saved=snapshot(mesh)
+    cost=cost_start
+    ceiling=cost_max
+    steps=rollbacks=batches=0
+    history=[]
+    while accepted>target and steps<max_steps:
+        batches+=1
+        n=accepted
+        for _ in range(min(batch_steps,max_steps-steps)):
+            guard()
+            _,new=mesh.cu_mesh.simplify_step(edge_penalty,skinny_penalty,cost,False)
+            guard()
+            new=int(new)
+            if not 0<new<=n:
+                raise GeometryQualityError("Native simplifier returned invalid face count")
+            steps+=1
+            history.append({"step":steps,"batch":batches,"threshold":cost,"before":n,"after":new})
+            n=new
+            if n<=target or n<=accepted*(1-batch_fraction) or history[-1]["before"]==n:
+                break
+        result=evaluate(mesh,batches,steps)
+        if result["pass"]:
+            old=accepted
+            accepted=n
+            # Avoid keeping two CPU snapshots at once.
+            saved=None
+            if accepted>target:
+                saved=snapshot(mesh)
+            history.append({"batch":batches,"decision":"accepted","faces":accepted,
+                            "threshold":cost,"surface":result})
+            persist({"original_faces":original,"target_faces":target,"actual_faces":accepted,
+                     "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":accepted<=target})
+            if accepted<=target:
+                break
+            if (old-accepted)/old<.01:
+                if cost>=ceiling:
+                    break
+                cost=min(ceiling,cost*2)
+        else:
+            rollbacks+=1
+            history.append({"batch":batches,"decision":"rollback","rejected_faces":n,
+                            "restored_faces":accepted,"threshold":cost,"surface":result})
+            restore(mesh,saved)
+            guard()
+            persist({"original_faces":original,"target_faces":target,"actual_faces":accepted,
+                     "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":False})
+            # The next attempt must use a genuinely lower cost. Do not retry
+            # indefinitely or climb back to a known rejected collapse cost.
+            ceiling=min(ceiling,cost/2)
+            cost=cost/4
+            if rollbacks>max_rollbacks or cost<1e-12:
+                break
+    return {"original_faces":original,"target_faces":target,"actual_faces":accepted,
+            "steps":steps,"rollbacks":rollbacks,"history":history,"target_reached":accepted<=target}
+
+
+def rollback_final_simplify(mesh,target):
+    import torch
+    if __package__:
+        from .geometry_audit import host_guard,record,progress_result,capture
+        from .device_memory import require_workspace,mark_profile_stage
+    else:
+        from geometry_audit import host_guard,record,progress_result,capture
+        from device_memory import require_workspace,mark_profile_stage
+    def snapshot(native):
+        v,f=native.read()
+        host_guard(v.numel()*v.element_size()+f.numel()*f.element_size())
+        return v.detach().to("cpu",copy=True),f.detach().to("cpu",copy=True)
+    def restore(native,saved):
+        if saved is None:
+            raise RuntimeError("Missing accepted geometry snapshot")
+        v,f=saved
+        require_workspace(2*(v.numel()*v.element_size()+f.numel()*f.element_size()),
+                          "final simplification rollback")
+        native.init(v.cuda(),f.cuda())
+        if int(native.num_faces)!=len(f):
+            raise RuntimeError("Rollback failed to restore face count")
+        rv,rf=native.read()
+        if not torch.equal(rv.cpu(),v) or not torch.equal(rf.cpu(),f):
+            raise RuntimeError("Rollback failed to restore exact geometry")
+        del rv,rf
+        torch.cuda.empty_cache()
+    def evaluate(native,batch,steps):
+        mark_profile_stage("geometry.final_batch_"+str(batch))
+        v,f=native.read()
+        result=progress_result(f"F_progress_{batch}_{steps}",v,f)
+        del v,f
+        return result
+    def persist(report):
+        record("simplification_final",report)
+    report=rollback_schedule(mesh,target,snapshot=snapshot,restore=restore,
+        evaluate=evaluate,persist=persist,
+        cost_start=setting("SPATIALA_GEOMETRY_COST_START",1e-9,float,1e-12,1e-5),
+        cost_max=setting("SPATIALA_GEOMETRY_FINAL_COST_MAX",1e-6,float,1e-12,1e-5),
+        max_steps=setting("SPATIALA_GEOMETRY_MAX_STEPS",256,int,1,1024),
+        max_rollbacks=setting("SPATIALA_FINAL_MAX_ROLLBACKS",3,int,0,8),
+        batch_fraction=setting("SPATIALA_FINAL_BATCH_FRACTION",.10,float,.02,.25),
+        batch_steps=setting("SPATIALA_FINAL_BATCH_STEPS",12,int,1,32),
+        edge_penalty=setting("SPATIALA_GEOMETRY_EDGE_PENALTY",.05,float,0,1),
+        skinny_penalty=setting("SPATIALA_GEOMETRY_SKINNY_PENALTY",.005,float,0,1))
+    persist(report)
+    if not report["target_reached"]:
+        v,f=mesh.read()
+        capture("F_best_accepted",v,f)
+        del v,f
+        raise GeometryQualityError(f"Final simplification stopped at last accepted {report['actual_faces']} faces; requested target {target}; quality bounds unchanged")
+    return report

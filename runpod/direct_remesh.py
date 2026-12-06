@@ -277,3 +277,103 @@ def validate_native_remesh():
     if not torch.equal(actual_f,expected_f):
         raise RuntimeError("Direct remesh parity failed: connectivity changed")
     LOG.info("Direct remesh native parity PASSED: vertices=%d faces=%d",len(actual_v),len(actual_f))
+
+
+def _candidate_values(name,default,lo,hi,limit):
+    values=[float(v.strip()) for v in os.getenv(name,default).split(",") if v.strip()]
+    if not 1<=len(values)<=limit or any(not lo<=v<=hi for v in values):
+        raise ValueError(f"{name} must contain 1..{limit} finite values in [{lo},{hi}]")
+    return list(dict.fromkeys(values))
+
+
+def closest_reference_positions(vertices,reference_vertices,reference_faces,bvh):
+    """One exact closest-point query per output vertex, reused across candidates."""
+    check_device(vertices,vertices.numel()*vertices.element_size(),"projection target")
+    targets=torch.empty_like(vertices)
+    for start in range(0,len(vertices),chunk_rows()):
+        part=vertices[start:start+chunk_rows()]
+        _,idx,uvw=bvh.unsigned_distance(part,return_uvw=True)
+        idx=idx.reshape(-1).long()
+        if not bool(((idx>=0)&(idx<len(reference_faces))).all().item()):
+            raise RuntimeError("Invalid closest point face index")
+        dst=(reference_vertices[reference_faces[idx]]*uvw.unsqueeze(-1)).sum(dim=1)
+        if not bool(torch.isfinite(dst).all().item()):
+            raise RuntimeError("Nonfinite closest point")
+        targets[start:start+len(part)].copy_(dst)
+        del part,idx,uvw,dst
+        check_active_budget()
+    return targets
+
+
+def interpolate_projection(base,targets,amount,chunk=None):
+    """Each trial uses the same unprojected vertices, not successive projection."""
+    if not 0<=amount<=1 or base.shape!=targets.shape:
+        raise ValueError("Invalid projection trial")
+    chunk=chunk_rows() if chunk is None else chunk
+    check_device(base,base.numel()*base.element_size(),"projection candidate")
+    candidate=torch.empty_like(base)
+    for start in range(0,len(base),chunk):
+        part=base[start:start+chunk]
+        candidate[start:start+len(part)].copy_(part-amount*(part-targets[start:start+len(part)]))
+    return candidate
+
+
+@torch.no_grad()
+def guarded_remesh(vertices,faces,center,scale,resolution,band=1,project_back=0,verbose=False,bvh=None):
+    """Bounded surface-qualified search. Never relax the acceptance threshold.
+
+    Band changes and projection are experimental reconstruction choices;
+    every candidate is compared with the same original filled depth reference.
+    The existing material BVH and source faces are not changed.
+    """
+    if __package__:
+        from .geometry_audit import capture,record,accept_remesh_candidate
+        from .geometry_quality import GeometryQualityError
+    else:
+        from geometry_audit import capture,record,accept_remesh_candidate
+        from geometry_quality import GeometryQualityError
+    # Prefer the exact requested parameters, then try partial projection
+    # and a narrower band. Retain the requested resolution throughout.
+    if not 0<band or not 0<=project_back<=1:
+        raise ValueError("Invalid remesh band/projection")
+    amounts=list(dict.fromkeys([float(project_back)]+_candidate_values(
+        "SPATIALA_REMESH_PROJECTION_CANDIDATES","0.5,0.85,0.95",0,1,3)))
+    ratios=list(dict.fromkeys([1.0]+_candidate_values(
+        "SPATIALA_REMESH_BAND_RATIOS","0.75",0.5,1,2)))
+    history=[]
+    attempt=0
+    for ratio in ratios:
+        actual_band=band*ratio
+        actual_scale=scale*(resolution+3*actual_band)/(resolution+3*band)
+        base,out_faces=direct_remesh(vertices,faces,center,actual_scale,resolution,
+            band=actual_band,project_back=0,verbose=verbose,bvh=bvh)
+        targets=None
+        for amount in amounts:
+            attempt+=1
+            mark_profile_stage("geometry.remesh_candidate_"+str(attempt))
+            if amount==0:
+                candidate=base
+            else:
+                if targets is None:
+                    targets=closest_reference_positions(base,vertices,faces,bvh)
+                candidate=interpolate_projection(base,targets,amount)
+            name="E_candidate_"+str(attempt)
+            stats=capture(name,candidate,out_faces)
+            if stats is None:
+                raise RuntimeError("Guarded remesh requires active audit")
+            passed=bool(stats.get("surface_guard",{}).get("pass",False))
+            history.append({"stage":name,"band":actual_band,"project_back":amount,
+                            "vertices":len(candidate),"faces":len(out_faces),"pass":passed,
+                            "surface_guard":stats.get("surface_guard")})
+            record("remesh_candidates",history)
+            LOG.info("Remesh candidate %d band=%g project=%g pass=%s",attempt,actual_band,amount,passed)
+            if passed:
+                record("selected_remesh",history[-1])
+                accept_remesh_candidate(name)
+                return candidate,out_faces
+            del candidate
+            check_active_budget()
+        del base,out_faces,targets
+        if vertices.is_cuda:
+            torch.cuda.empty_cache()
+    raise GeometryQualityError("No bounded remesh candidate preserved the original surface; see E_candidate depth reports")

@@ -48,7 +48,7 @@ def patch_export(source):
         _geometry_budget()""")
     source=once(source,"        mesh.init(*cumesh.remeshing.remesh_narrow_band_dc(",
         """        if _direct_geometry():
-            from direct_remesh import direct_remesh as _remesher
+            from direct_remesh import guarded_remesh as _remesher
         else:
             _remesher = cumesh.remeshing.remesh_narrow_band_dc
         mesh.init(*_remesher(""")
@@ -56,7 +56,7 @@ def patch_export(source):
         """        if _preserve_geometry():
             _geometry_budget()
         from geometry_audit import enabled as _geometry_enabled
-        if _geometry_enabled():
+        if _geometry_enabled() and not _direct_geometry():
             _av, _af = mesh.read()
             _geometry_capture("E_remesh", _av, _af)
             del _av, _af
