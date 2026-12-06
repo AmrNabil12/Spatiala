@@ -30,6 +30,7 @@ class QueueWorker:
         self.engine = engine
         self.lock = threading.Lock()
         self.partition_validated = False
+        self.geometry_validated = False
 
     def __call__(self, event):
         body = event.get('input')
@@ -82,6 +83,15 @@ class QueueWorker:
                                 from sparse_partition_check import validate_native_partition
                             validate_native_partition()
                             self.partition_validated = True
+                            torch.cuda.empty_cache()
+                        if monitor is not None and not self.geometry_validated and os.getenv('SPATIALA_GEOMETRY_PRESERVE') == '1':
+                            progress('validating_geometry_native')
+                            if __package__:
+                                from .geometry_guard import validate_native_geometry
+                            else:
+                                from geometry_guard import validate_native_geometry
+                            validate_native_geometry()
+                            self.geometry_validated = True
                             torch.cuda.empty_cache()
                         progress('loading_weights')
                         if self.engine is None:

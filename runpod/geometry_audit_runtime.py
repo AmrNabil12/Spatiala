@@ -39,14 +39,13 @@ def patch_export(source):
             del _av, _af
         if verbose:
             print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")""")
-    source=once(source,"        mesh.simplify(decimation_target, verbose=verbose)\n    \n    if use_tqdm:",
-        """        from geometry_guard import enabled as _preserve_geometry, simplify_candidate as _quality_simplify
+    source=once(source,"        # Simplify and clean the remeshed result (similar logic to above)\n        mesh.simplify(decimation_target, verbose=verbose)",
+        """        # Simplify and clean the remeshed result (similar logic to above)
+        from geometry_guard import simplify_candidate as _quality_simplify
         if _preserve_geometry():
             _quality_simplify(mesh, decimation_target, "final")
         else:
-            mesh.simplify(decimation_target, verbose=verbose)
-
-    if use_tqdm:""")
+            mesh.simplify(decimation_target, verbose=verbose)""")
     return once(source,"    # --- UV Parameterization ---",
         """    from geometry_guard import enabled as _preserve_geometry, final_cleanup as _quality_cleanup
     if _preserve_geometry():

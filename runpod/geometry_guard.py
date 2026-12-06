@@ -234,3 +234,30 @@ def final_cleanup(mesh):
     native_guard()
     report["after_native_repair_faces"]=int(mesh.num_faces)
     record("final_cleanup",report)
+
+
+def validate_native_geometry():
+    """Cheap installed-wheel canary, before expensive model inference."""
+    import cumesh
+    import torch
+    import trimesh
+    sample=trimesh.creation.icosphere(subdivisions=2,radius=.25)
+    v=torch.as_tensor(np.asarray(sample.vertices),dtype=torch.float32,device="cuda")
+    f=torch.as_tensor(np.asarray(sample.faces),dtype=torch.int32,device="cuda")
+    native=cumesh.CuMesh()
+    native.init(v,torch.cat((f,f[:1],f[:1,:1].expand(1,3)),dim=0).contiguous())
+    native.remove_duplicate_faces()
+    native.remove_degenerate_faces()
+    if int(native.num_faces)!=len(f):
+        raise RuntimeError("CuMesh cleanup canary failed")
+    report=capped_simplify(native,len(f)-1,cost_start=1e-8,cost_max=1e-8,max_steps=1)
+    if not report["history"]:
+        raise RuntimeError("CuMesh capped native step was not exercised")
+    native.repair_non_manifold_edges()
+    native.unify_face_orientations()
+    vv,ff=native.read()
+    if not len(ff) or not bool(torch.isfinite(vv).all().item()):
+        raise RuntimeError("CuMesh geometry canary produced invalid mesh")
+    torch.cuda.synchronize()
+    native_guard()
+    LOG.info("CuMesh quality-path native API canary PASSED")
