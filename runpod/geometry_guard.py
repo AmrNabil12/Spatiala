@@ -118,7 +118,7 @@ def native_guard():
     check_active_budget()
 
 
-def capped_simplify(mesh,target,*,cost_start=1e-9,cost_max=1e-8,max_steps=256,edge_penalty=.05,skinny_penalty=.005,guard=native_guard):
+def capped_simplify(mesh,target,*,cost_start=1e-9,cost_max=1e-8,max_steps=256,edge_penalty=.05,skinny_penalty=.005,guard=native_guard,on_progress=None):
     """Use the verified native step API, not simplify()'s unlimited escalation."""
     if target<=0 or not 0<cost_start<=cost_max or max_steps<1:
         raise ValueError("Invalid capped simplification parameters")
@@ -140,6 +140,8 @@ def capped_simplify(mesh,target,*,cost_start=1e-9,cost_max=1e-8,max_steps=256,ed
         ratio=(n-new)/n
         stagnant=stagnant+1 if ratio<.001 else 0
         n=new
+        if on_progress is not None:
+            on_progress(step+1,n,original)
         if n<=target:
             break
         if ratio<.01 and thresh<cost_max:
@@ -156,7 +158,20 @@ def simplify_candidate(mesh,target,stage):
         from .geometry_audit import record
     else:
         from geometry_audit import record
-    report=capped_simplify(mesh,target,
+    checkpoints=[.75,.5,.25]
+    def progress(step,n,original):
+        if stage!="final" or not checkpoints or n>original*checkpoints[0]:
+            return
+        while checkpoints and n<=original*checkpoints[0]:
+            checkpoints.pop(0)
+        if __package__:
+            from .geometry_audit import validate_progress
+        else:
+            from geometry_audit import validate_progress
+        v,f=mesh.read()
+        validate_progress("F_progress_"+str(step),v,f)
+        del v,f
+    report=capped_simplify(mesh,target,on_progress=progress,
         cost_start=setting("SPATIALA_GEOMETRY_COST_START",1e-9,float,1e-12,1e-5),
         cost_max=(setting("SPATIALA_GEOMETRY_FINAL_COST_MAX",1e-6,float,1e-12,1e-5)
                   if stage=="final" else setting("SPATIALA_GEOMETRY_COST_MAX",1e-8,float,1e-12,1e-5)),
@@ -201,11 +216,14 @@ def prepare_initial(mesh):
     native_guard()
     record("initial_cleanup",{"faces_before":before,"faces_after":int(native.num_faces),
                               "method":"CuMesh duplicate/degenerate removal; no component deletion"})
-    mode=os.getenv("SPATIALA_GEOMETRY_INITIAL_MODE","guarded")
+    mode=os.getenv("SPATIALA_GEOMETRY_INITIAL_MODE","direct")
     if mode=="guarded":
         simplify_candidate(native,initial_target(),"initial")
-    elif mode!="raw":
-        raise ValueError("SPATIALA_GEOMETRY_INITIAL_MODE must be guarded or raw")
+    elif mode not in ("raw","direct"):
+        raise ValueError("SPATIALA_GEOMETRY_INITIAL_MODE must be guarded, raw or direct")
+    else:
+        record("simplification_initial",{"mode":mode,"target_reached":None,
+               "actual_faces":int(native.num_faces),"no_edge_collapses":True})
     mesh.vertices,mesh.faces=native.read()
     del native
     torch.cuda.empty_cache()

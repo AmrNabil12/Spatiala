@@ -18,6 +18,19 @@ def patch_pipeline(source):
             _geometry_capture("B_filled", m.vertices, m.faces)""")
 
 def patch_export(source):
+    source=once(source,"    # Initialize CUDA mesh handler\n    mesh = cumesh.CuMesh()\n    mesh.init(vertices, faces)\n    \n    # --- Initial Mesh Cleaning ---\n    # Fills holes as much as we can before processing\n    mesh.fill_holes(max_hole_perimeter=3e-2)\n    if verbose:\n        print(f\"After filling holes: {mesh.num_vertices} vertices, {mesh.num_faces} faces\")\n    vertices, faces = mesh.read()",
+        """    from direct_remesh import direct_enabled as _direct_geometry
+    mesh = cumesh.CuMesh()
+    if not _direct_geometry():
+        mesh.init(vertices, faces)
+        mesh.fill_holes(max_hole_perimeter=3e-2)
+        if verbose:
+            print(f"After filling holes: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
+        vertices, faces = mesh.read()
+    elif not remesh:
+        raise ValueError("Direct geometry mode requires remesh")
+    # Direct mode already has the pipeline's original filled and cleaned mesh.
+    # Do not keep a second CuMesh copy or perform another hole-fill pass.""")
     source=once(source,"    # Build BVH for the current mesh to guide remeshing",
         """    from geometry_audit import capture as _geometry_capture
     from geometry_guard import enabled as _preserve_geometry, native_guard as _geometry_budget
@@ -26,9 +39,19 @@ def patch_export(source):
         torch.cuda.empty_cache()
         _geometry_budget()
     # Build BVH for the current mesh to guide remeshing""")
-    source=once(source,'    bvh = cumesh.cuBVH(vertices, faces)',"""    bvh = cumesh.cuBVH(vertices, faces)
+    source=once(source,'    bvh = cumesh.cuBVH(vertices, faces)',"""    if _direct_geometry():
+        from direct_remesh import build_reference
+        bvh = build_reference(vertices, faces)
+    else:
+        bvh = cumesh.cuBVH(vertices, faces)
     if _preserve_geometry():
         _geometry_budget()""")
+    source=once(source,"        mesh.init(*cumesh.remeshing.remesh_narrow_band_dc(",
+        """        if _direct_geometry():
+            from direct_remesh import direct_remesh as _remesher
+        else:
+            _remesher = cumesh.remeshing.remesh_narrow_band_dc
+        mesh.init(*_remesher(""")
     source=once(source,'        if verbose:\n            print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")',
         """        if _preserve_geometry():
             _geometry_budget()

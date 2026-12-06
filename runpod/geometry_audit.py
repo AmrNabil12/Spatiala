@@ -202,6 +202,7 @@ class Audit:
         self.previous=None
         self.previous_name=None
         self.final_reference=None
+        self.remesh_reference=None
 
     def save(self):
         publish_json(self.directory/"geometry-quality.json",self.report)
@@ -238,6 +239,8 @@ class Audit:
                 stats["ray_changes"]=compare_depth(self.previous,rays)
             if stage=="B_filled":
                 self.final_reference=rays
+            if stage=="E_remesh":
+                self.remesh_reference=rays
             if stage=="G_glb" and self.final_reference is not None:
                 stats["compared_to_filled"]=compare_depth(self.final_reference,rays)
             if preserve_enabled() and self.final_reference is not None and stage not in ("B_filled",):
@@ -255,13 +258,13 @@ class Audit:
         self.report["stages"][stage]=stats
         self.save()
         # Abort an early destructive simplification before building its BVH.
-        if (preserve_enabled() and stage=="C_initial_simplify"
+        if (preserve_enabled() and stage in ("C_initial_simplify","D_export_fill")
                 and not stats.get("surface_guard",{}).get("pass",False)):
             if __package__:
                 from .geometry_quality import GeometryQualityError
             else:
                 from geometry_quality import GeometryQualityError
-            raise GeometryQualityError("Initial simplification failed surface preservation; see geometry-quality.json")
+            raise GeometryQualityError(stage+" failed surface preservation; see geometry-quality.json")
 
     def checkpoint(self,mesh,params):
         if os.getenv("SPATIALA_GEOMETRY_CHECKPOINT")!="1":
@@ -367,3 +370,29 @@ def record(name,value):
     if a is not None:
         a.report["experiments"][name]=value
         a.save()
+
+
+def validate_progress(stage,vertices,faces):
+    """Compare final collapse checkpoints with the remeshed reference.
+    Preserve a separate cumulative reference; no drift through pairwise checks.
+    """
+    a=_ACTIVE.get()
+    if a is None:
+        raise RuntimeError("Missing progressive geometry audit")
+    if a.remesh_reference is None:
+        raise RuntimeError("Missing remeshed reference for progressive simplification")
+    a.capture(stage,vertices,faces)
+    with np.load(a.directory/(stage+"-depth.npz"),allow_pickle=False) as data:
+        res=a.report["experiments"]["geometry_resolution"]
+        result=surface_metrics(a.remesh_reference,data,1/float(res),
+            max_voxels=setting("SPATIALA_SURFACE_MAX_VOXELS",6,float,1,32),
+            max_fraction=setting("SPATIALA_SURFACE_MAX_FRACTION",.005,float,0,.05),
+            max_region=setting("SPATIALA_SURFACE_MAX_REGION",24,int,1,1024))
+    a.report["stages"][stage]["relative_to_remesh"]=result
+    a.save()
+    if not result["pass"]:
+        if __package__:
+            from .geometry_quality import GeometryQualityError
+        else:
+            from geometry_quality import GeometryQualityError
+        raise GeometryQualityError(stage+" lost surface during final simplification")
