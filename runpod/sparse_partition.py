@@ -38,10 +38,12 @@ def tile_rows():
     return _positive("SPATIALA_SPARSE_TILE_ROWS", 1048576)
 
 
+def inference_active(module):
+    return _SCOPE.get() and not module.training and not torch.is_grad_enabled()
+
+
 def should_partition(module, x):
-    if not (_SCOPE.get() and not module.training and not torch.is_grad_enabled()):
-        return False
-    if not x.feats.is_cuda:
+    if not inference_active(module) or not x.feats.is_cuda:
         return False
     tier = os.getenv("SPATIALA_GPU_TIER", "48")
     threshold = _positive("SPATIALA_SPARSE_PARTITION_THRESHOLD", 4000000 if tier == "24" else 12000000)
@@ -67,16 +69,19 @@ def partitions(coords, halo, cap):
     def visit(ids, lo, hi):
         if not len(ids):
             return
-        if len(ids) <= cap:
-            core = np.ones(len(ids), dtype=np.bool_)
-            for axis in range(4):
-                if halo[axis]:
-                    col = coords[ids, axis]
-                    core &= (col >= lo[axis]) & (col < hi[axis])
-            positions = np.flatnonzero(core)
-            if len(positions):
-                yield ids, positions
+        # Drop halo-only boxes even when their candidate count exceeds cap.
+        # This also prevents an empty core from producing a false cap failure.
+        core = np.ones(len(ids), dtype=np.bool_)
+        for axis in range(4):
+            if halo[axis]:
+                col = coords[ids, axis]
+                core &= (col >= lo[axis]) & (col < hi[axis])
+        if not core.any():
             return
+        if len(ids) <= cap:
+            yield ids, np.flatnonzero(core)
+            return
+        del core
         axis = max(range(4), key=lambda a: hi[a]-lo[a])
         if hi[axis]-lo[axis] <= 1:
             # Even a single core coordinate cannot fit its halo. Do not silently
@@ -99,6 +104,10 @@ def partitions(coords, halo, cap):
 def partitioned_conv(feats, coords, shape, weight, bias, dilation, conv, cap=None):
     if torch.is_grad_enabled():
         raise RuntimeError("Partitioned convolution is inference-only")
+    # FlexGEMM checks ctx.needs_input_grad rather than outer grad mode.
+    # Detach aliases (no copies) to select its forward-only map builder.
+    feats, weight = feats.detach(), weight.detach()
+    bias = None if bias is None else bias.detach()
     cap = tile_rows() if cap is None else cap
     if cap < 1:
         raise ValueError("Tile cap must be positive")

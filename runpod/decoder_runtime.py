@@ -102,9 +102,12 @@ def patch_decoder(source):
     return before + "class SparseUnetVaeDecoder(nn.Module):" + decoder
 
 def patch_sparse_conv(source):
+    raw = source.encode()
+    if hashlib.sha1(f"blob {len(raw)}\\0".encode() + raw).hexdigest() != "d25619475e4bf39307f97d47b3828b19c48cd7da":
+        raise ValueError("Unexpected pinned sparse convolution source")
     source = replace_once(source, "from flex_gemm.ops.spconv import sparse_submanifold_conv3d",
                           "from flex_gemm.ops.spconv import sparse_submanifold_conv3d\\nimport sparse_partition as _partition")
-    return replace_once(source, "    neighbor_cache = x.get_spatial_cache(neighbor_cache_key)",
+    source = replace_once(source, "    neighbor_cache = x.get_spatial_cache(neighbor_cache_key)",
         """    if _partition.should_partition(self, x):
         # Never pass a global neighbor map into the tile path.
         x.get_spatial_cache().pop(neighbor_cache_key, None)
@@ -113,6 +116,14 @@ def patch_sparse_conv(source):
             self.dilation, sparse_submanifold_conv3d)
         return x.replace(out)
     neighbor_cache = x.get_spatial_cache(neighbor_cache_key)""")
+    # No gradients are needed in decoder inference; avoid backward-only map
+    # metadata even on the stock path. Training and other models are unchanged.
+    return replace_once(source, "        x.feats,\\n        x.coords,\\n        torch.Size([*x.shape, *x.spatial_shape]),\\n        self.weight,\\n        self.bias,",
+        """        x.feats.detach() if _partition.inference_active(self) else x.feats,
+        x.coords,
+        torch.Size([*x.shape, *x.spatial_shape]),
+        self.weight.detach() if _partition.inference_active(self) else self.weight,
+        self.bias.detach() if self.bias is not None and _partition.inference_active(self) else self.bias,""")
 
 def patch_geometry(source):
     # Apply after existing mesh_workspace lifetime patch.

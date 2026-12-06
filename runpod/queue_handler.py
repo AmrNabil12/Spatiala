@@ -25,6 +25,7 @@ class QueueWorker:
         self.store = store
         self.engine = engine
         self.lock = threading.Lock()
+        self.partition_validated = False
 
     def __call__(self, event):
         body = event.get('input')
@@ -67,6 +68,15 @@ class QueueWorker:
                         monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda,
                                                budget_bytes=policy['budget_bytes'])
                     with monitor if monitor is not None else nullcontext():
+                        if monitor is not None and not self.partition_validated and os.getenv('SPATIALA_VALIDATE_SPARSE_PARTITION') == '1':
+                            progress('validating_sparse_partition')
+                            if __package__:
+                                from .sparse_partition_check import validate_native_partition
+                            else:
+                                from sparse_partition_check import validate_native_partition
+                            validate_native_partition()
+                            self.partition_validated = True
+                            torch.cuda.empty_cache()
                         progress('loading_weights')
                         if self.engine is None:
                             self.engine = Trellis2Engine()

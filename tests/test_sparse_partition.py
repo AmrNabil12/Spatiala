@@ -55,12 +55,15 @@ class SparsePartitionTests(unittest.TestCase):
         coords = torch.cartesian_prod(torch.arange(2),torch.arange(7),torch.arange(4),torch.arange(3)).int()
         coords = coords[torch.randperm(len(coords))][:100]
         feats = torch.randn(len(coords),3)
-        weight = torch.randn(4,3,3,3,3)
-        bias = torch.randn(4)
+        weight = torch.randn(4,3,3,3,3).requires_grad_()
+        bias = torch.randn(4).requires_grad_()
         shape = torch.Size([2,3,7,4,3])
         seen = []
         def counted(*args):
             seen.append(len(args[0]))
+            self.assertFalse(args[0].requires_grad)
+            self.assertFalse(args[3].requires_grad)
+            self.assertFalse(args[4].requires_grad)
             return reference(*args)
         with torch.no_grad():
             for dilation in ((1,1,1),(2,1,1)):
@@ -73,7 +76,7 @@ class SparsePartitionTests(unittest.TestCase):
     def test_scope_and_patch(self):
         from types import SimpleNamespace
         module = nn.Module().eval()
-        fake = SimpleNamespace(feats=SimpleNamespace(is_cuda=True, __len__=lambda: 10))
+        fake = SimpleNamespace()
         class Feats:
             is_cuda=True
             def __len__(self): return 10
@@ -90,6 +93,8 @@ class SparsePartitionTests(unittest.TestCase):
                 self.assertFalse(call(module.train()))
         source=(ROOT/"trellis2/modules/sparse/conv/conv_flex_gemm.py").read_text()
         compile(patch_sparse_conv(source),"conv","exec")
+        with self.assertRaises(ValueError):
+            patch_sparse_conv(source+"\n")
 
     def test_c2s_exact(self):
         class Tensor:
