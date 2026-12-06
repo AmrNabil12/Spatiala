@@ -40,7 +40,7 @@ idle timeout. Set SPATIALA_GPU_TIER=24 on trellis2 and 48 on trellis2_1.
 Set SPATIALA_QUALIFIED_PIPELINES=512,1024,1024_cascade on the standard endpoint
 only after qualification; on high set 1536_cascade only after qualification.
 For an isolated test endpoint temporarily admit exactly the route under test.
-Set SPATIALA_MEM_PROFILE=1 for qualification. Keep the 48,000,000,000-byte observed device
+Set SPATIALA_MEM_PROFILE=1 for qualification. Keep the 45 GB observed device
 budget for high and a 23 GB standard budget (or less if physical capacity requires).
 GPU capacity is checked before loading and per request; 96 GB is not accepted.
 Neither budget is guaranteed for every input; monitor and qualify actual hardware.
@@ -53,5 +53,3 @@ Neither budget is guaranteed for every input; monitor and qualify actual hardwar
 4. Verify S3-only resume after worker idle shutdown; check receipt endpoint identity.
 5. On each GPU class compare GLB quality, actual resolution, memory profile and sampled device peak.
 6. Do not merge or deploy production until the GPU tests pass.
-
-For the restarted memory-only 48 GB experiment, see [baseline-memory-only.md](baseline-memory-only.md). Enable SPATIALA_MEMORY_ONLY=1 on the high-resolution test worker only. Leave it unset or 0 to use the restored baseline processing. Do not retain the old geometry, partition or chunk settings.

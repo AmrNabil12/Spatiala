@@ -18,11 +18,12 @@ def mark_profile_stage(stage):
 
 
 class DeviceMemory:
-    def __init__(self, path, cuda, interval=0.05, budget_bytes=BUDGET):
+    def __init__(self, path, cuda, interval=0.05, budget_bytes=BUDGET, reference_validation=False):
         self.path = Path(path)
         self.cuda = cuda
         self.interval = interval
         self.budget = budget_bytes
+        self.reference_validation = reference_validation
         self.stop = threading.Event()
         self.lock = threading.Lock()
         self.stage = "initializing"
@@ -58,7 +59,8 @@ class DeviceMemory:
         self.sample()
         _, total = self.cuda.mem_get_info(0)
         # Limit the PyTorch allocator; leave a native CUDA workspace margin.
-        self.cuda.set_per_process_memory_fraction(min(1.0, (self.budget - MARGIN) / total), 0)
+        if not self.reference_validation:
+            self.cuda.set_per_process_memory_fraction(min(1.0, (self.budget - MARGIN) / total), 0)
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
         self.token = _ACTIVE.set(self)
@@ -75,7 +77,10 @@ class DeviceMemory:
         except Exception as error:
             self.error = str(error)
         peak = max(self.peaks.values(), default=0)
-        report = {"budget_bytes": self.budget, "allocator_margin_bytes": MARGIN,
+        report = {"budget_bytes": self.budget, "allocator_margin_bytes": 0 if self.reference_validation else MARGIN,
+                  "reference_validation": self.reference_validation,
+                  "production_48gb_budget_bytes": BUDGET,
+                  "observed_within_48gb": self.samples > 0 and not self.error and peak <= BUDGET,
                   "sample_interval_seconds": self.interval, "sample_count": self.samples,
                   "peak_device_used_bytes": peak, "stage_peaks_bytes": self.peaks,
                   "peak_stage": max(self.peaks, key=self.peaks.get) if self.peaks else None,

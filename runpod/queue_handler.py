@@ -65,7 +65,8 @@ class QueueWorker:
                         import torch
                         policy = validate_cuda(torch, params.pipeline_type)
                         monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda,
-                                               budget_bytes=policy['budget_bytes'])
+                                               budget_bytes=policy['budget_bytes'],
+                                               reference_validation=policy.get('reference_validation', False))
                     with monitor if monitor is not None else nullcontext():
                         progress('loading_weights')
                         if self.engine is None:
@@ -97,6 +98,8 @@ class QueueWorker:
                             'budget_bytes': report['budget_bytes'],
                             'peak_stage': report['peak_stage'],
                             'sample_count': report['sample_count'],
+                            'reference_validation': report['reference_validation'],
+                            'observed_within_48gb': report['observed_within_48gb'],
                         }
                     # Commit point: all artifacts/profiles and engine cleanup finished first.
                     publish_json(job / 'manifest.json', result)

@@ -51,3 +51,31 @@ class WorkerGpuTierTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "48 GB GPU"):
                 engine.generate_glb(None, GenerationParams(pipeline_type="1536_cascade"), jobs / "mesh.glb")
         engine._run_once.assert_not_called()
+
+
+    def test_reference_gpu_requires_explicit_opt_in_and_high_route(self):
+        from unittest.mock import patch
+        from runpod.gpu_policy import validate_device, required_tier
+        name = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+        total = 95 * 1024**3
+        with patch.dict("os.environ", {"SPATIALA_GPU_TIER":"96",
+                                      "SPATIALA_REFERENCE_VALIDATION":"0"}):
+            with self.assertRaises(ValueError):
+                validate_device(name,total,pipeline_type="1536_cascade")
+        with patch.dict("os.environ", {"SPATIALA_GPU_TIER":"96",
+                                      "SPATIALA_REFERENCE_VALIDATION":"1"}):
+            policy = validate_device(name,total,pipeline_type="1536_cascade")
+            self.assertTrue(policy["reference_validation"])
+            self.assertEqual(policy["budget_bytes"],total)
+            self.assertEqual(policy["tier"],96)
+            self.assertEqual(required_tier("1536_cascade"),48)
+            with self.assertRaises(ValueError):
+                validate_device(name,total,pipeline_type="1024_cascade")
+            with self.assertRaises(ValueError):
+                validate_device("Ada",48 * 1024**3,pipeline_type="1536_cascade")
+            with self.assertRaises(ValueError):
+                validate_device(name,total,count=2)
+        with patch.dict("os.environ", {"SPATIALA_GPU_TIER":"48",
+                                      "SPATIALA_REFERENCE_VALIDATION":"1"}):
+            with self.assertRaises(ValueError):
+                validate_device(name,total)
