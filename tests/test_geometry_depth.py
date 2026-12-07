@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 import tempfile
+import sys
 import unittest
 from pathlib import Path
 import numpy as np
@@ -11,7 +12,7 @@ class DepthTraceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
-        path = Path(cls.tmp.name)/"geometry_depth.so"
+        path = Path(cls.tmp.name)/"libgeometry_depth.so"
         source = Path(__file__).resolve().parents[1]/"runpod"/"geometry_depth.cpp"
         subprocess.run(["g++","-O3","-std=c++17","-shared","-fPIC",str(source),"-o",str(path)],check=True)
         cls.raster = DepthRaster(path)
@@ -52,3 +53,17 @@ class DepthTraceTests(unittest.TestCase):
             self.assertTrue((trace.directory/"03_initial_simplify.npz").is_file())
             self.assertTrue((trace.directory/"03_initial_simplify.json").is_file())
             self.assertTrue((trace.directory/"03_initial_simplify.png").is_file())
+
+
+    def test_flat_runtime_default_library_and_capture(self):
+        # Reproduce the Docker /app file layout and run in a fresh interpreter.
+        # Prior tests passed because the library had lived outside the import path.
+        source = Path(__file__).resolve().parents[1]/"runpod"/"geometry_depth.py"
+        with tempfile.TemporaryDirectory() as root:
+            shutil.copyfile(source, Path(root)/"geometry_depth.py")
+            shutil.copyfile(Path(self.tmp.name)/"libgeometry_depth.so",
+                            Path(root)/"libgeometry_depth.so")
+            subprocess.run([sys.executable, "-c",
+                            "import geometry_depth; "
+                            "assert geometry_depth.__file__.endswith('geometry_depth.py'); "
+                            "assert geometry_depth.smoke_test()"], cwd=root, check=True)

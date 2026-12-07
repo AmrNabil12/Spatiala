@@ -142,7 +142,10 @@ RUN cd /usr/local/lib/python3.10/dist-packages && \
     cp o_voxel/postprocess.py o_voxel/postprocess_upstream.py && \
     git apply --unidiff-zero /app/texture-padding.patch
 COPY --link runpod/geometry_depth.cpp runpod/geometry_depth.py /app/
-RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/geometry_depth.so
+# Use a distinct library basename: Python prefers extension modules over .py.
+# Exercise the exact flat runtime import before any image can be published.
+RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/libgeometry_depth.so && \
+    python -c "import geometry_depth; assert geometry_depth.__file__.endswith('geometry_depth.py'); assert geometry_depth.smoke_test()"
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.

@@ -61,7 +61,7 @@ def host(value, dtype):
 
 class DepthRaster:
     def __init__(self, library=None):
-        path = library or Path(__file__).with_name("geometry_depth.so")
+        path = library or Path(__file__).with_name("libgeometry_depth.so")
         self.lib = ctypes.CDLL(str(path))
         self.raster = self.lib.raster_depth
         self.raster.argtypes = [
@@ -138,6 +138,32 @@ class GeometryDepthTrace:
                             vertices=len(vertices),faces=len(faces),elapsed_s=time.monotonic()-start))
         self.captured.add(label)
         return dict(label=label,**result)
+
+
+def smoke_test():
+    """Exercise the actual flat runtime import, default ctypes loader and disk output."""
+    import tempfile
+    raster = DepthRaster()
+    v = np.array([[0, 0, 3], [4, 0, 3], [0, 4, 3]], dtype=np.float32)
+    f = np.array([[0, 1, 2]], dtype=np.int32)
+    matrix = np.column_stack([np.eye(3), np.zeros(3)])
+    depth = raster.depth(v, f, matrix, 4, 4)
+    if depth[0, 0] != 3 or not np.isinf(depth[3, 3]):
+        raise RuntimeError("CPU depth rasterizer self-test failed")
+    # Exercise default capture and both coordinate paths with actual files.
+    with tempfile.TemporaryDirectory() as root:
+        trace = GeometryDepthTrace(root, raster)
+        for stage, label in STAGES.items():
+            result = trace.capture(stage, (v, f))
+            if result is None or result["label"] != label:
+                raise RuntimeError("Missing depth capture: " + label)
+            with np.load(trace.directory / (label + ".npz")) as stored:
+                if stored["depth"].shape != (HEIGHT, WIDTH):
+                    raise RuntimeError("Invalid depth artifact: " + label)
+            for ext in (".png", ".json"):
+                if not (trace.directory / (label + ext)).is_file():
+                    raise RuntimeError("Missing depth artifact: " + label + ext)
+    return True
 
 
 def main():

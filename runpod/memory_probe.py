@@ -208,7 +208,9 @@ class MemoryProbe:
             result = trace.capture(stage, value)
             if result is not None:
                 self.event("geometry_depth", stage=stage, **result)
+                log.info("CPU depth captured: %s", result["label"])
         except Exception as error:
+            log.warning("Depth trace unavailable at %s: %s", stage, error)
             self.event("warning", message=f"Depth trace unavailable at {stage}: {error}")
 
     def geometry_fingerprint(self, stage, value):
@@ -509,7 +511,9 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
                 else:
                     from geometry_depth import GeometryDepthTrace
                 probe.depth_trace = GeometryDepthTrace(directory)
+                log.info("CPU geometry depth trace enabled: %s", probe.depth_trace.directory)
             except Exception as error:
+                log.error("Depth trace initialization failed: %s", error)
                 probe.event("warning", message=f"Depth trace initialization failed: {error}")
         probe.instrument(cleanup)
         log.info("CUDA memory profile: %s", directory)

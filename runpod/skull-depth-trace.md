@@ -31,8 +31,8 @@ Additional CPU time and host RAM are expected; GPU memory qualification still
 requires real run. A partially recorded trace is not proof of absent defects.
 
 Local reference (Linux with g++, numpy, Pillow, trimesh):
-g++ -O3 -std=c++17 -shared -fPIC runpod/geometry_depth.cpp -o /tmp/geometry_depth.so
-python -m runpod.geometry_depth mesh.glb reference-depth --library /tmp/geometry_depth.so
+g++ -O3 -std=c++17 -shared -fPIC runpod/geometry_depth.cpp -o /tmp/libgeometry_depth.so
+python -m runpod.geometry_depth mesh.glb reference-depth --library /tmp/libgeometry_depth.so
 
 Compare the NPZ arrays at the same pixels and camera, not only the ROI median;
 the gap is localized and scalar statistics can hide it. Confirm reproduced
@@ -45,3 +45,26 @@ and camera produce 408000 hit pixels in the crop, ROI 90th percentile depth
 absolute depth difference 0.0000975 (99th percentile 0.002275; isolated edge
 pixels can disagree substantially). The fixed reference does reproduce the
 localized gap. No assertion that a later server run reproduces this input exactly.
+
+## First diagnostic run and corrected runtime packaging
+
+Job 49086a65ef474381a2a8436867af61a9 / 7e55f51 completed at observed
+45,939,425,280 bytes (12,913 samples), 1408, 544.47 seconds overall.
+All depth captures were missing. The environment had SPATIALA_GEOMETRY_DEPTH=1
+and events.jsonl explicitly recorded "dynamic module does not define module
+export function (PyInit_geometry_depth)". The flat runtime placed geometry_depth.so
+beside geometry_depth.py; CPython imported the ctypes library as an extension.
+The local tests had not exercised that deployment layout. The library is now
+libgeometry_depth.so, with both a fresh-interpreter flat-layout regression test
+and a Docker build smoke test covering default load, rasterization, and all eight
+stage artifact writes. The smoke test is CPU-only. Capture failures and successes
+also appear in container logs. No changes to generation math or memory policy.
+
+Against job 3e575312945e4160a9a62f42087be016 / e36b081, all saved geometry
+fingerprints from preprocessing through decoder hole filling, including raw
+vertices/faces, shape/texture latent and subdivision outputs, match exactly.
+The first changed fingerprint is after initial mesh simplification:
+2,566,100 / 16,743,622 vs 2,566,925 / 16,748,396 vertices/faces.
+This supports run-to-run variation in simplification, not a proven origin of the
+persistent skull gap. No intermediate depth evidence was captured. Do not revert
+or replace geometry operations until a complete localized depth comparison.
