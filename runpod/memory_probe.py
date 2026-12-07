@@ -50,6 +50,7 @@ class MemoryProbe:
         self.owner = threading.get_ident()
         self.geometry_trace = os.getenv("SPATIALA_GEOMETRY_TRACE", "0") == "1"
         self.depth_trace = None
+        self.evidence = None
         self.depth_requested = os.getenv("SPATIALA_GEOMETRY_DEPTH", "0") == "1"
         self.models = dict(self.p.models)
         for name in ("image_cond_model", "rembg_model"):
@@ -232,7 +233,11 @@ class MemoryProbe:
         with self.stage(name, self.facts((args, kwargs))) as frame:
             if name == "simplifying_mesh":
                 self.geometry_fingerprint("before_initial_simplify", getattr(fn, "__self__", None))
+            if self.evidence is not None and name == "5.decoder_upsample":
+                self.evidence.sparse("cascade-low-latent",args[0])
             result = fn(*args, **kwargs)
+            if self.evidence is not None:
+                self.evidence.checkpoint(name,result)
             frame["output"] = self.facts(result)
             if name in ("1.preprocess", "2.condition", "3.sparse_structure", "5.decoder_upsample",
                         "7.texture", "8.shape_decode", "8.texture_decode", "8.decode_latent",
@@ -253,11 +258,25 @@ class MemoryProbe:
                 data["low_vram"] = mod.low_vram
             if hasattr(mod, "chunk_size"):
                 data["chunk_size"] = mod.chunk_size
-            self.enter(name, data, name.startswith("forward."))
+            frame=self.enter(name, data, name.startswith("forward."))
+            if args and hasattr(args[0],"feats"):
+                frame["input_rows"]=len(args[0].feats)
         def after(mod, args, output):
+            if self.evidence is not None and name.startswith("decoder.shape_slat_decoder.") and "SparseResBlockC2S3d" in name:
+                phase=self.decoder_phase()
+                if phase:
+                    self.evidence.subdivision(phase,int(name.split(".")[2]),output)
             self.leave(self.facts(output))
         cleanup.callback(module.register_forward_pre_hook(before).remove)
         cleanup.callback(module.register_forward_hook(after).remove)
+
+    def decoder_phase(self):
+        names={s["name"] for s in self.stack}
+        if "5.decoder_upsample" in names:
+            return "cascade"
+        if "8.shape_decode" in names:
+            return "shape"
+        return None
 
     def dispatch(self, cleanup, mod, names):
         # Observe the callable actually invoked. A config string or installed wheel
@@ -302,6 +321,17 @@ class MemoryProbe:
                             if mod.__name__ in ("cumesh.remeshing", "trellis2.models.sc_vaes.fdg_vae"):
                                 self.geometry_fingerprint(mod.__name__ + "." + _name, result)
                             return result
+                if (self.evidence is not None and threading.get_ident()==self.owner
+                        and mod.__name__=="trellis2.modules.sparse.conv.conv_flex_gemm"
+                        and _name=="sparse_submanifold_conv3d" and self.decoder_phase()):
+                    block=next((s for s in reversed(self.stack) if s["name"].startswith("decoder.shape_slat_decoder.")),None)
+                    result=_fn(*args,**kw)
+                    if block is not None:
+                        level=int(block["name"].split(".")[2])
+                        if "SparseResBlockC2S3d" in block["name"] and len(args[1])!=block.get("input_rows"):
+                            level+=1
+                        self.evidence.conv(self.decoder_phase(),level,args,result,block["name"])
+                    return result
                 return _fn(*args, **kw)
             cleanup.enter_context(patch.object(mod, name, observed))
 
@@ -326,7 +356,11 @@ class MemoryProbe:
                     metadata["resolution_reduced"] = metadata["hr_resolution"] < metadata["resolution"]
                 if "coords" in frame.f_locals:
                     metadata["coords"] = self.facts(frame.f_locals["coords"])
-                self.enter(marks.pop(frame.f_lineno), metadata, True)
+                label=marks.pop(frame.f_lineno)
+                if self.evidence is not None and label=="6.shape.high":
+                    self.evidence.save("cascade-quantized-coords",dict(coords=frame.f_locals["coords"]),
+                                       **{k:v for k,v in metadata.items() if k!="coords"})
+                self.enter(label, metadata, True)
             return local
         def trace(frame, event, arg):
             return local if frame.f_code is original.__func__.__code__ else None
@@ -339,6 +373,8 @@ class MemoryProbe:
                 sys.settrace(None)
             self.leave()
             self.geometry_fingerprint("cascade_result", result)
+            if self.evidence is not None:
+                self.evidence.checkpoint("cascade_result",result)
             return result
 
     def instrument(self, cleanup):
@@ -447,6 +483,23 @@ class MemoryProbe:
             for i, stage in enumerate(getattr(decoder, "blocks", ())):
                 for j, block in enumerate(stage):
                     self.hook(cleanup, block, f"decoder.{decoder_name}.{i}.{j}.{type(block).__name__}")
+        # Seven-channel pre-activation field and sampled LayerNorm evidence.
+        # Hooks retain no activation tensors and are inert on ordinary jobs.
+        def raw_field(mod,args,result):
+            if self.evidence is not None and self.decoder_phase()=="shape":
+                self.evidence.final_field(result)
+        shape_decoder=p.models["shape_slat_decoder"]
+        cleanup.callback(shape_decoder.output_layer.register_forward_hook(raw_field).remove)
+        def norm_hook(name):
+            def observe(mod,args,result):
+                phase=self.decoder_phase()
+                if self.evidence is not None and phase:
+                    self.evidence.norm(phase,name,mod,args,result)
+            return observe
+        for name,module in shape_decoder.named_modules():
+            if isinstance(module,self.torch.nn.LayerNorm):
+                cleanup.callback(module.register_forward_hook(norm_hook(name)).remove)
+
         # DINOv3 invokes individual layers directly, bypassing model.forward.
         if hasattr(self.models["image_cond_model"], "layer"):
             self.hook(cleanup, self.models["image_cond_model"].layer[0], "forward.dino_layer0")

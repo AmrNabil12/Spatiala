@@ -28,6 +28,12 @@ class QueueWorker:
 
     def __call__(self, event):
         body = event.get('input')
+        if isinstance(body,dict) and 'diagnostic' in body:
+            if __package__:
+                from .decoder_diagnostic_job import run
+            else:
+                from decoder_diagnostic_job import run
+            return run(self,event,body)
         if not isinstance(body, dict) or set(body) != {'schema_version', 'client_job_id', 'input_sha256', 'params'}:
             raise ValueError('Queue input requires schema_version, client_job_id, input_sha256 and params only')
         if type(body['schema_version']) is not int or body['schema_version'] != SCHEMA_VERSION:

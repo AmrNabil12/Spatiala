@@ -146,6 +146,8 @@ COPY --link runpod/geometry_depth.cpp runpod/geometry_depth.py runpod/dual_grid_
 # Exercise the exact flat runtime import before any image can be published.
 RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/libgeometry_depth.so && \
     python -c "import geometry_depth; assert geometry_depth.__file__.endswith('geometry_depth.py'); assert geometry_depth.smoke_test(); import dual_grid_roi; assert dual_grid_roi.smoke_test()"
+COPY --link runpod/decoder_evidence.py runpod/decoder_diagnostic_job.py /app/
+RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
