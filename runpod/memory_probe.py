@@ -283,6 +283,22 @@ class MemoryProbe:
                                 # Exact converter inputs, not a synthetic reconstructed mesh.
                                 self.geometry_fingerprint("dual_grid_input_fields", args[:4])
                             result = _fn(*args, **kw)
+                            if (mod.__name__ == "trellis2.models.sc_vaes.fdg_vae"
+                                    and _name == "flexible_dual_grid_to_mesh"
+                                    and os.getenv("SPATIALA_DUAL_GRID_ROI", "0") == "1"
+                                    and not getattr(self, "roi_captured", False)):
+                                try:
+                                    if __package__:
+                                        from .dual_grid_roi import capture
+                                    else:
+                                        from dual_grid_roi import capture
+                                    evidence = capture(self.directory, _fn, args, kw, result)
+                                    self.roi_captured = True
+                                    self.event("dual_grid_roi", **evidence)
+                                    log.info("CPU dual-grid ROI captured: %s", evidence)
+                                except Exception as error:
+                                    self.event("warning", message=f"Dual-grid ROI unavailable: {error}")
+                                    log.warning("Dual-grid ROI unavailable: %s", error)
                             if mod.__name__ in ("cumesh.remeshing", "trellis2.models.sc_vaes.fdg_vae"):
                                 self.geometry_fingerprint(mod.__name__ + "." + _name, result)
                             return result
@@ -479,7 +495,7 @@ def profile_job(engine, parent, params, is_oom, honor_env=True):
                 "PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF", "CUDA_VISIBLE_DEVICES", "SPATIALA_REVISION",
                 "SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE",
                 "SPATIALA_GEOMETRY_TRACE", "FLEX_GEMM_AUTOTUNE_CACHE_PATH",
-                "SPATIALA_VANILLA_EXPORT", "SPATIALA_GEOMETRY_DEPTH"]
+                "SPATIALA_VANILLA_EXPORT", "SPATIALA_GEOMETRY_DEPTH", "SPATIALA_DUAL_GRID_ROI"]
         from trellis2.models.sc_vaes.fdg_vae import flexible_dual_grid_to_mesh
         mesh_source = Path(flexible_dual_grid_to_mesh.__code__.co_filename)
         probe.event("environment", mesh_converter_sha256=hashlib.sha256(mesh_source.read_bytes()).hexdigest(),
