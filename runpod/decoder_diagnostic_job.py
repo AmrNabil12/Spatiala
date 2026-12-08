@@ -35,7 +35,7 @@ LOG=logging.getLogger(__name__)
 def validate_request(body):
     if set(body)!={"diagnostic","schema_version","client_job_id","source_job_id","input_sha256","params"}:
         raise ValueError("Invalid diagnostic request fields")
-    if body["diagnostic"] not in ("capture-shape","replay-shape","capture-sparse") or type(body["schema_version"]) is not int or body["schema_version"]!=SCHEMA_VERSION:
+    if body["diagnostic"] not in ("capture-shape","replay-shape","capture-sparse","capture-coordinate-shape") or type(body["schema_version"]) is not int or body["schema_version"]!=SCHEMA_VERSION:
         raise ValueError("Unsupported diagnostic request")
     job,source=identifier(body["client_job_id"]),identifier(body["source_job_id"])
     if job==source: raise ValueError("Use a new diagnostic job ID")
@@ -358,6 +358,231 @@ def sparse_experiment(engine, directory, image, params):
         flow.cpu();decoder.cpu()
 
 
+# Explicit diagnostic only; keep normal generation, weights and memory policy intact.
+COORDINATE_MODE = "capture-coordinate-shape"
+COORDINATE_STAGE1_JOB = "08c91d7b0a984477b32e9476b34c5692"
+COORDINATE_INPUT_SHA = "007ee8f87bb602e736715a4e7deed99c425d7a5a7917026bf4011f3f7ac691ff"
+COORDINATE_HASHES = {
+    "baseline": "35f652a59ef5f00fec118338eca7afb805931f71ea7911d144d3268d08a073b0",
+    "sdpa-math": "ccdbf0b480931a93dc1d9dcef6be188de03abc229fe06416a276cb0606799b9c",
+    "cpu-sdpa": "6f945f237e1736b463d68eb9809d8a6ff09116a7ddcc024d2d8451f9403b5253",
+}
+
+
+def cpu_alternative_coords(baseline):
+    # Exact set delta from uploaded, verified CPU replay, not an inferred repair.
+    added = {(0,9,14,4),(0,9,15,4),(0,12,12,30),(0,17,16,2),
+             (0,19,16,3),(0,19,17,3),(0,24,16,5),(0,24,17,5)}
+    removed = {(0,8,15,3),(0,8,16,3),(0,18,17,1),(0,19,17,26),
+               (0,20,17,2),(0,20,18,2),(0,25,17,4),(0,25,18,4)}
+    original = set(map(tuple, baseline.tolist()))
+    if not removed <= original or added & original:
+        raise ValueError("CPU coordinate delta does not match baseline")
+    return np.asarray(sorted((original-removed)|added), dtype=np.int32)
+
+
+def validate_coordinate_array(coords, label):
+    if (coords.dtype != np.int32 or coords.ndim != 2 or coords.shape[1] != 4
+        or np.any(coords[:,0] != 0) or np.any(coords[:,1:] < 0) or np.any(coords[:,1:] >= 32)
+        or len(np.unique(coords, axis=0)) != len(coords)):
+        raise ValueError("Invalid sparse coordinates: " + label)
+    if hashlib.sha256(coords.tobytes()).hexdigest() != COORDINATE_HASHES[label]:
+        raise ValueError("Coordinate fingerprint mismatch: " + label)
+
+
+def coordinate_source(store, source_job, body, params):
+    """Verify stage-one evidence and original generation before allocating GPU."""
+    if body["source_job_id"] != COORDINATE_STAGE1_JOB or body["input_sha256"] != COORDINATE_INPUT_SHA:
+        raise ValueError("This experiment is scoped to the verified stage-one job and input")
+    src = json.loads((source_job/"diagnostic-manifest.json").read_text())
+    if (src.get("sparse_status") != "completed" or src.get("status") != "diagnostic_completed"
+        or src.get("revision") != "319e5884798e96248d251dc1555654f92a88655f"
+        or src["input_sha256"] != body["input_sha256"] or src["params"] != params.model_dump()):
+        raise ValueError("Stage-one manifest mismatch")
+    root = (store.root/src["profile_prefix"]).resolve()
+    if not root.is_relative_to(source_job.resolve()): raise ValueError("Stage-one path escapes job")
+    report = json.loads((root/"report.json").read_text())
+    if (report.get("status") != "completed" or not all(report["historical_match"].values())
+        or not report["comparisons"]["native-repeat"]["ordered_coords_exact"]
+        or not all(v["exact"] for v in report["comparisons"]["native-repeat"]["tensors"].values())):
+        raise ValueError("Stage-one reproducibility checks failed")
+    coords = {}
+    for label in ("baseline", "sdpa-math"):
+        path = root/(label+".npz")
+        if file_hash(path) != report["runs"][label]["file_sha256"]: raise ValueError("Stage-one artifact hash mismatch")
+        with np.load(path,allow_pickle=False) as z: coords[label] = z["coords"]
+        validate_coordinate_array(coords[label],label)
+    coords["cpu-sdpa"] = cpu_alternative_coords(coords["baseline"])
+    validate_coordinate_array(coords["cpu-sdpa"],"cpu-sdpa")
+    rng_path = root/"conditioning-and-rng.npz"
+    if file_hash(rng_path) != report["conditioning_file_sha256"]: raise ValueError("Conditioning/RNG artifact hash mismatch")
+    with np.load(rng_path,allow_pickle=False) as z:
+        rng = {k:z[k] for k in ("after_cpu_rng","after_cuda_rng")}
+    original = store.job(identifier(src["source_job_id"]))
+    manifest = json.loads((original/"manifest.json").read_text())
+    path = (original/"input.png").resolve()
+    if (not path.is_relative_to(original.resolve()) or path.stat().st_size>32*1024**2
+        or sha256_file(path)!=body["input_sha256"]
+        or manifest["request_fingerprint"]!=fingerprint(body["input_sha256"],params.model_dump())):
+        raise ValueError("Original input/parameters mismatch")
+    ref = previous_reference(store,original,manifest)
+    raw_key = "trellis2.models.sc_vaes.fdg_vae.flexible_dual_grid_to_mesh"
+    if not ref.get("cascade_result") or not ref.get(raw_key):
+        raise RuntimeError("Historical shape and raw geometry fingerprints unavailable; do not spend GPU credits")
+    return _decode_uploaded_image(path.read_bytes()), dict(coords=coords,rng=rng,stage1=report,historical=ref)
+
+
+def aligned_shape_noise(base_coords, base_feats, target_coords, stage):
+    """Copy original feature rows by exact coordinate, not by row index.
+    New rows use a stage/coordinate-keyed independent standard-normal stream.
+    Shared new rows are identical across variants, regardless of iteration order.
+    Does not touch Torch or NumPy global RNG state.
+    """
+    if base_feats.dtype != np.float32 or base_feats.ndim != 2 or len(base_coords)!=len(base_feats):
+        raise ValueError("Unexpected baseline noise representation")
+    lookup = {tuple(c):i for i,c in enumerate(base_coords.tolist())}
+    keys = list(map(tuple,target_coords.tolist()))
+    if len(lookup)!=len(base_coords) or len(set(keys))!=len(keys): raise ValueError("Duplicate noise coordinates")
+    result = np.empty((len(keys),base_feats.shape[1]),dtype=np.float32)
+    shared = 0
+    for i,c in enumerate(keys):
+        j = lookup.get(c)
+        if j is not None:
+            result[i] = base_feats[j]; shared += 1
+        else:
+            seed = int.from_bytes(hashlib.sha256(("spatiala-coordinate-v1:"+stage+":"+",".join(map(str,c))).encode()).digest()[:16],"little")
+            result[i] = np.random.Generator(np.random.PCG64(seed)).standard_normal(base_feats.shape[1],dtype=np.float32)
+    return result, dict(shared=shared,new=len(keys)-shared,removed=len(lookup)-shared)
+
+
+def coordinate_shape_experiment(engine,directory,image,params,source,monitor):
+    import torch
+    import memory_only
+    from trellis2.modules.attention import config as attention
+    if __package__:
+        from .geometry_depth import GeometryDepthTrace
+    else:
+        from geometry_depth import GeometryDepthTrace
+    p = engine._pipeline
+    out = directory/"coordinate-shape"; out.mkdir(exist_ok=False)
+    report = dict(status="starting",stage1_job=COORDINATE_STAGE1_JOB,variants={},
+                  policy="native cascade; exact baseline noise on shared coordinates; coordinate-keyed noise only on added rows; texture latent sampled as in historical shape diagnostic; raw decode only",
+                  limitations=["Different adaptive resolution confounds same-grid noise comparison; skip raw decode in that case.",
+                    "Raw ROI improvement is not a general quality or final GLB guarantee.","The CPU alternative is not the accepted Blackwell coordinate set."])
+    def save(): publish_json(out/"report.json",report)
+    def host(t): return t.detach().cpu().contiguous().numpy().copy()
+    def fp(v): return fingerprint_value(v)
+    def check_budget():
+        torch.cuda.synchronize(); monitor.sample()
+        if monitor.error or max(monitor.peaks.values(),default=0)>monitor.budget:
+            raise RuntimeError("Device memory budget exceeded or sampling failed")
+    baseline_noise = {}
+    sampler = p.shape_slat_sampler; orig_sample = sampler.sample
+    orig_cond = p.get_cond; orig_sparse = p.sample_sparse_structure
+    prior = source["historical"]["cascade_result"]
+    raw_key = "trellis2.models.sc_vaes.fdg_vae.flexible_dual_grid_to_mesh"
+    rng = source["rng"]
+    def run_one(label):
+        baseline = label=="baseline"
+        root = out/label; root.mkdir()
+        item = report["variants"][label] = dict(status="running",noise={},conditioning={})
+        start = time.monotonic(); save()
+        trace = GeometryDepthTrace(root)
+        def get_cond(*args,**kwargs):
+            result=orig_cond(*args,**kwargs)
+            r=str(args[1] if len(args)>1 else kwargs["resolution"])
+            item["conditioning"][r]=fp(result)
+            if item["conditioning"][r]!=source["stage1"]["conditioning"][r]:
+                raise RuntimeError("Conditioning differs from stage one: "+r)
+            return result
+        def sparse(*args,**kwargs):
+            if baseline:
+                c=orig_sparse(*args,**kwargs)
+                if not np.array_equal(host(c),source["coords"][label]): raise RuntimeError("Historical sparse baseline mismatch")
+                if not np.array_equal(host(torch.get_rng_state()),rng["after_cpu_rng"]) or not np.array_equal(host(torch.cuda.get_rng_state()),rng["after_cuda_rng"]):
+                    raise RuntimeError("Post-sparse RNG differs from stage one")
+            else:
+                c=torch.from_numpy(source["coords"][label]).to(p.device)
+                torch.set_rng_state(torch.from_numpy(rng["after_cpu_rng"].copy()))
+                torch.cuda.set_rng_state(torch.from_numpy(rng["after_cuda_rng"].copy()))
+            item["sparse_coords"]=fp(c);return c
+        def sample(model,noise,*args,**kwargs):
+            stage = ("low" if model is p.models["shape_slat_flow_model_512"] else
+                     "high" if model is p.models["shape_slat_flow_model_1024"] else None)
+            if stage is None or stage in item["noise"]: raise RuntimeError("Unexpected shape sampler invocation")
+            coords,feats=host(noise.coords),host(noise.feats)
+            if baseline:
+                baseline_noise[stage]=(coords,feats)
+                counts=dict(shared=len(coords),new=0,removed=0)
+            else:
+                bc,bf=baseline_noise[stage]
+                feats,counts=aligned_shape_noise(bc,bf,coords,stage)
+                # Verify actual shared-row equality before passing the replacement.
+                noise=noise.replace(feats=torch.from_numpy(feats).to(noise.feats.device,dtype=noise.feats.dtype))
+                if not np.array_equal(host(noise.feats),feats): raise RuntimeError("Noise transfer mismatch")
+            np.savez_compressed(root/(stage+"-noise.npz"),coords=coords,feats=feats)
+            item["noise"][stage]=dict(**counts,coords=fp(noise.coords),feats=fp(noise.feats))
+            monitor.mark(label+"_"+stage+"_shape");save()
+            result=orig_sample(model,noise,*args,**kwargs)
+            check_budget();return result
+        def boundary(shape,tex,res):
+            item["resolution"]=int(res);item["shape_latent"]=fp(shape)
+            if set(item["noise"])!={"low","high"}: raise RuntimeError("Missing shape noise capture")
+            np.savez_compressed(root/"shape-latent.npz",coords=host(shape.coords),feats=host(shape.feats))
+            if baseline and [item["shape_latent"],int(res)]!=prior:
+                raise RuntimeError("Historical high shape latent mismatch; alternatives blocked")
+            if not baseline and res!=report["variants"]["baseline"]["resolution"]:
+                item["status"]="resolution_changed";save();return []
+            monitor.mark(label+"_raw_decode");check_budget()
+            with memory_only.final_shape_decode(): meshes,subs=p.decode_shape_slat(shape,res)
+            check_budget()
+            if len(meshes)!=1: raise RuntimeError("Expected one raw mesh")
+            raw=fp(meshes)[0];item["raw_shape"]=raw
+            if baseline and [raw["vertices"],raw["faces"]]!=source["historical"][raw_key]:
+                raise RuntimeError("Historical raw geometry fingerprint mismatch; alternatives blocked")
+            trace.capture(raw_key,meshes[0])
+            with np.load(trace.directory/"01_raw_dual_grid.npz",allow_pickle=False) as z:
+                depth,roi=z["depth"],z["roi"]
+            finite=np.isfinite(depth); deep=roi&finite&(depth>3.7); unhit=roi&~finite
+            item["roi"]=dict(pixels=int(roi.sum()),deep_pixels=int(deep.sum()),unhit_pixels=int(unhit.sum()),
+                              deep_or_unhit=int((deep|unhit).sum()))
+            if baseline and (item["roi"]["pixels"]!=6908 or item["roi"]["deep_pixels"]!=594):
+                raise RuntimeError("Historical skull ROI mismatch; alternatives blocked")
+            if not baseline:
+                with np.load(out/"baseline"/"geometry-depth"/"01_raw_dual_grid.npz",allow_pickle=False) as z:
+                    old=z["depth"]; old_roi=z["roi"]
+                if not np.array_equal(roi,old_roi): raise RuntimeError("ROI mismatch")
+                old_bad=roi&((old>3.7)|~np.isfinite(old));new_bad=deep|unhit
+                both=np.isfinite(old)&finite
+                item["roi_comparison"]=dict(recovered=int((old_bad&~new_bad).sum()),new_bad=int((new_bad&~old_bad).sum()),
+                    persistent=int((old_bad&new_bad).sum()),crop_hit_changes=int((np.isfinite(old)!=finite).sum()),
+                    crop_mean_abs_depth_delta=float(np.abs(old[both]-depth[both]).mean()) if both.any() else None)
+            del meshes,subs
+            item["status"]="completed";save();return []
+        try:
+            monitor.mark(label+"_conditioning")
+            with torch.no_grad(), ExitStack() as stack:
+                stack.enter_context(patch.object(p,"get_cond",get_cond))
+                stack.enter_context(patch.object(p,"sample_sparse_structure",sparse))
+                stack.enter_context(patch.object(sampler,"sample",sample))
+                stack.enter_context(patch.object(p,"decode_latent",boundary))
+                p.run(image,seed=params.seed,preprocess_image=params.preprocess_image,pipeline_type=params.pipeline_type)
+            if item["status"] not in ("completed","resolution_changed"): raise RuntimeError("Raw boundary was not reached")
+            if not engine._release_vram(offload_models=True): raise RuntimeError("Worker cleanup failed")
+            check_budget();item["seconds"]=time.monotonic()-start;save()
+        except Exception as exc:
+            item["status"]="failed";item["error"]=str(exc);save();raise
+    try:
+        if not p.low_vram or attention.BACKEND!="flash_attn": raise RuntimeError("Expected original low-VRAM FlashAttention worker")
+        run_one("baseline")
+        # Prefer the same-GPU attention alternative; CPU is a separate sensitivity control.
+        run_one("sdpa-math");run_one("cpu-sdpa")
+        report["status"]="completed";save()
+        return dict(coordinate_status=report["status"],variants={k:v["status"] for k,v in report["variants"].items()})
+    except Exception as exc:
+        report["status"]="failed";report["error"]=str(exc);save();raise
+
+
 def run(worker,event,body):
     if os.getenv("SPATIALA_DECODER_DIAGNOSTICS")!="1":
         raise ValueError("Explicit diagnostic mode is disabled")
@@ -375,8 +600,10 @@ def run(worker,event,body):
             return result
         store.headroom(minimum=2*1024**3)
         source_job=store.job(source)
-        checkpoint=None; image=None; reference=None
-        if body["diagnostic"] in ("capture-shape","capture-sparse"):
+        checkpoint=None; image=None; reference=None; coordinate_data=None
+        if body["diagnostic"]==COORDINATE_MODE:
+            image,coordinate_data=coordinate_source(store,source_job,body,params)
+        elif body["diagnostic"] in ("capture-shape","capture-sparse"):
             manifest=json.loads((source_job/"manifest.json").read_text())
             source_path=source_job/"input.png"
             if not source_path.resolve().is_relative_to(store.root) or source_path.stat().st_size>32*1024**2:
@@ -408,7 +635,10 @@ def run(worker,event,body):
                     if engine.status!="ready": engine._load_worker()
                     if engine.status!="ready": raise RuntimeError("Model initialization failed")
                     monitor.mark("shape_diagnostic")
-                    if body["diagnostic"]=="capture-sparse":
+                    if body["diagnostic"]==COORDINATE_MODE:
+                        result=coordinate_shape_experiment(engine,directory,image,params,coordinate_data,monitor)
+                        prefix=(directory/"coordinate-shape").relative_to(store.root).as_posix()+"/"
+                    elif body["diagnostic"]=="capture-sparse":
                         result=sparse_experiment(engine,directory,image,params)
                         prefix=(directory/"sparse-experiment").relative_to(store.root).as_posix()+"/"
                     else:
