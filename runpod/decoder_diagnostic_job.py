@@ -35,7 +35,7 @@ LOG=logging.getLogger(__name__)
 def validate_request(body):
     if set(body)!={"diagnostic","schema_version","client_job_id","source_job_id","input_sha256","params"}:
         raise ValueError("Invalid diagnostic request fields")
-    if body["diagnostic"] not in ("capture-shape","replay-shape","capture-sparse","capture-coordinate-shape") or type(body["schema_version"]) is not int or body["schema_version"]!=SCHEMA_VERSION:
+    if body["diagnostic"] not in ("capture-shape","replay-shape","capture-sparse","capture-coordinate-shape","validate-sparse-sdpa-glb") or type(body["schema_version"]) is not int or body["schema_version"]!=SCHEMA_VERSION:
         raise ValueError("Unsupported diagnostic request")
     job,source=identifier(body["client_job_id"]),identifier(body["source_job_id"])
     if job==source: raise ValueError("Use a new diagnostic job ID")
@@ -583,6 +583,188 @@ def coordinate_shape_experiment(engine,directory,image,params,source,monitor):
         report["status"]="failed";report["error"]=str(exc);save();raise
 
 
+# Explicit validation job, not a production backend setting. Only the dense
+# sparse-structure flow sampler is switched; native downstream RNG is untouched.
+FULL_SDPA_MODE = "validate-sparse-sdpa-glb"
+
+
+def full_sdpa_experiment(engine, directory, image, params, source):
+    import torch
+    from torch.nn.attention import sdpa_kernel, SDPBackend
+    from trellis2.modules.attention import config as attention
+    from trellis2.modules.sparse import config as sparse_config
+
+    p = engine._pipeline
+    out = directory / "sparse-sdpa-glb"
+    out.mkdir(exist_ok=False)
+    prior = source["stage1"]
+    expected = prior["runs"]["sdpa-math"]["tensors"]
+    report = dict(status="starting", mode=FULL_SDPA_MODE, stage1_job=COORDINATE_STAGE1_JOB,
+                  policy="math-only dense attention during the original sparse flow sampler; original noise generation, cascade, texture, decode, simplification and export",
+                  conditioning={}, downstream_noise={}, backend_checks=[],
+                  limitations=["One image/seed; no general quality claim.",
+                               "Raw and final ROI depth are geometric metrics, not texture or global quality metrics.",
+                               "Native row-based RNG assigns different features when coordinate count/order changes."])
+    def save(): publish_json(out / "report.json", report)
+    def fp(value): return fingerprint_value(value)
+    def flags():
+        return {name: bool(getattr(torch.backends.cuda, name)()) for name in
+                ("flash_sdp_enabled", "math_sdp_enabled", "mem_efficient_sdp_enabled", "cudnn_sdp_enabled")
+                if hasattr(torch.backends.cuda, name)}
+    original_flags = flags()
+    dense_backend, sparse_backend = attention.BACKEND, sparse_config.ATTN
+    report["original_backends"] = dict(dense=dense_backend, sparse=sparse_backend, sdpa_flags=original_flags)
+    def assert_native(label):
+        if attention.BACKEND != dense_backend or sparse_config.ATTN != sparse_backend or flags() != original_flags:
+            raise RuntimeError("Native attention settings were not restored: " + label)
+        report["backend_checks"].append(label)
+    def read_rng():
+        return dict(cpu=fp(torch.get_rng_state()), cuda=fp(torch.cuda.get_rng_state()))
+    sampler = p.sparse_structure_sampler
+    original_sample = sampler.sample
+    original_sparse = p.sample_sparse_structure
+    original_cond = p.get_cond
+    shape_sampler, texture_sampler = p.shape_slat_sampler, p.tex_slat_sampler
+    original_shape_sample, original_texture_sample = shape_sampler.sample, texture_sampler.sample
+    metadata = {}
+
+    def get_cond(*args, **kwargs):
+        assert_native("conditioning")
+        result = original_cond(*args, **kwargs)
+        resolution = str(args[1] if len(args) > 1 else kwargs["resolution"])
+        if resolution in report["conditioning"]:
+            raise RuntimeError("Unexpected repeat conditioning")
+        actual = fp(result)
+        report["conditioning"][resolution] = actual
+        save()
+        if actual != prior["conditioning"][resolution]:
+            raise RuntimeError("Stage-one conditioning mismatch at " + resolution)
+        return result
+
+    def sample(model, noise, *args, **kwargs):
+        assert_native("before_sparse_sampler")
+        if model is not p.models["sparse_structure_flow_model"] or "sparse_noise" in report:
+            raise RuntimeError("Unexpected sparse sampler call")
+        if set(report["conditioning"]) != {"512", "1024"}:
+            raise RuntimeError("Expected both conditioning resolutions")
+        report["sparse_noise"] = fp(noise)
+        report["rng_before_sampler"] = read_rng()
+        save()
+        if report["sparse_noise"] != expected["noise"]:
+            raise RuntimeError("Stage-one sparse noise mismatch")
+        start = time.monotonic()
+        attention.BACKEND = "sdpa"
+        try:
+            with sdpa_kernel(SDPBackend.MATH):
+                active = flags()
+                if not active.get("math_sdp_enabled") or any(v for k,v in active.items() if k != "math_sdp_enabled"):
+                    raise RuntimeError("SDPA math-only context not active")
+                report["active_sparse_backend"] = dict(dense=attention.BACKEND, sparse=sparse_config.ATTN, sdpa_flags=active)
+                LOG.info("Validation: SDPA Math enabled only for sparse-structure flow sampler")
+                result = original_sample(model, noise, *args, **kwargs)
+        finally:
+            attention.BACKEND = dense_backend
+        assert_native("after_sparse_sampler")
+        LOG.info("Validation: original dense/sparse FlashAttention restored")
+        report["sparse_sampler_seconds"] = time.monotonic() - start
+        report["sparse_latent"] = fp(result.samples)
+        report["stage1_latent_exact"] = report["sparse_latent"] == expected["latent"]
+        report["rng_after_sampler"] = read_rng()
+        save()
+        return result
+
+    def sample_sparse(*args, **kwargs):
+        coords = original_sparse(*args, **kwargs)
+        assert_native("after_sparse_structure")
+        report["sparse_coords"] = fp(coords)
+        report["stage1_coords_exact"] = report["sparse_coords"] == expected["coords"]
+        report["rng_after_sparse"] = read_rng()
+        report["post_sparse_rng_matches_stage1"] = {
+            name: report["rng_after_sparse"][name]["sha256"] == hashlib.sha256(source["rng"][key].tobytes()).hexdigest()
+            for name,key in (("cpu","after_cpu_rng"),("cuda","after_cuda_rng"))}
+        save()
+        # Do not silently substitute coordinates or restore the historical RNG.
+        # A different latent/coordinate set would not test the matched candidate.
+        if not report.get("stage1_latent_exact") or not report["stage1_coords_exact"]:
+            raise RuntimeError("Stage-one SDPA candidate not reproduced; downstream validation blocked")
+        return coords
+
+    def observe_noise(label, original, model, noise, *args, **kwargs):
+        assert_native(label)
+        if not report.get("stage1_coords_exact") or label in report["downstream_noise"]:
+            raise RuntimeError("Unexpected downstream sampler call: " + label)
+        item = dict(coords=fp(noise.coords), feats=fp(noise.feats), rng=read_rng())
+        if label in ("shape_low", "shape_high"):
+            path = out / (label + "-noise.npz")
+            np.savez_compressed(path, coords=noise.coords.detach().cpu().contiguous().numpy(),
+                                feats=noise.feats.detach().cpu().contiguous().numpy())
+            item.update(file=path.name, file_sha256=file_hash(path))
+        report["downstream_noise"][label] = item
+        save()
+        # Exact same object and arguments, no random draws, reseeding or remapping.
+        return original(model, noise, *args, **kwargs)
+
+    def shape_sample(model, noise, *args, **kwargs):
+        if model is p.models["shape_slat_flow_model_512"]: label = "shape_low"
+        elif model is p.models["shape_slat_flow_model_1024"]: label = "shape_high"
+        else: raise RuntimeError("Unexpected shape sampler model")
+        return observe_noise(label, original_shape_sample, model, noise, *args, **kwargs)
+
+    def texture_sample(model, noise, *args, **kwargs):
+        return observe_noise("texture", original_texture_sample, model, noise, *args, **kwargs)
+
+    try:
+        if not p.low_vram or dense_backend != "flash_attn" or sparse_backend != "flash_attn":
+            raise RuntimeError("Expected original low-VRAM FlashAttention worker")
+        if os.getenv("SPATIALA_VANILLA_EXPORT", "0") != "0":
+            raise RuntimeError("Preserve original material-recovery exporter")
+        save()
+        start = time.monotonic()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(p, "get_cond", get_cond))
+            stack.enter_context(patch.object(p, "sample_sparse_structure", sample_sparse))
+            stack.enter_context(patch.object(sampler, "sample", sample))
+            stack.enter_context(patch.object(shape_sampler, "sample", shape_sample))
+            stack.enter_context(patch.object(texture_sampler, "sample", texture_sample))
+            # This calls the existing production generation path, including its
+            # normal GPU lock, profile, cleanup, adaptive resolution and exporter.
+            engine.generate_glb(image, params, directory / "generation.tmp.glb",
+                                profile_dir=directory, on_metadata=metadata.update)
+        assert_native("after_full_generation")
+        if set(report["downstream_noise"]) != {"shape_low", "shape_high", "texture"}:
+            raise RuntimeError("Missing native downstream noise evidence")
+        profiles = list(directory.glob("profile-*"))
+        if len(profiles) != 1:
+            raise RuntimeError("Expected exactly one full-generation profile")
+        profile = profiles[0]
+        report["decoded_resolution"] = metadata["decoded_resolution"]
+        report["depth"] = {}
+        for path in sorted((profile / "geometry-depth").glob("*.npz")):
+            with np.load(path, allow_pickle=False) as z:
+                depth, roi = z["depth"], z["roi"]
+            if depth.shape != (680,600) or roi.shape != depth.shape or roi.dtype != np.bool_ or int(roi.sum()) != 6908:
+                raise RuntimeError("Unexpected historical skull ROI")
+            finite = np.isfinite(depth)
+            deep, unhit = roi & finite & (depth > 3.7), roi & ~finite
+            report["depth"][path.stem] = dict(pixels=int(roi.sum()), deep_pixels=int(deep.sum()),
+                                              unhit_pixels=int(unhit.sum()), deep_or_unhit=int((deep|unhit).sum()))
+        # A missing optional depth map is explicitly reported, not passed off as
+        # a quality result. Keep the actual GLB available for independent audit.
+        report["raw_depth_available"] = "01_raw_dual_grid" in report["depth"]
+        report["final_depth_available"] = "08_final_glb" in report["depth"]
+        report["generation_seconds"] = time.monotonic() - start
+        report["status"] = "generated_pending_memory_and_artifact_validation"
+        save()
+        return dict(full_sdpa_status="generated", decoded_resolution=metadata["decoded_resolution"],
+                    raw_depth_available=report["raw_depth_available"], final_depth_available=report["final_depth_available"],
+                    full_sdpa_report=(out / "report.json").relative_to(directory).as_posix()), profile
+    except Exception as exc:
+        report["status"] = "failed"
+        report["error"] = str(exc)
+        save()
+        raise
+
+
 def run(worker,event,body):
     if os.getenv("SPATIALA_DECODER_DIAGNOSTICS")!="1":
         raise ValueError("Explicit diagnostic mode is disabled")
@@ -601,7 +783,7 @@ def run(worker,event,body):
         store.headroom(minimum=2*1024**3)
         source_job=store.job(source)
         checkpoint=None; image=None; reference=None; coordinate_data=None
-        if body["diagnostic"]==COORDINATE_MODE:
+        if body["diagnostic"] in (COORDINATE_MODE,FULL_SDPA_MODE):
             image,coordinate_data=coordinate_source(store,source_job,body,params)
         elif body["diagnostic"] in ("capture-shape","capture-sparse"):
             manifest=json.loads((source_job/"manifest.json").read_text())
@@ -635,7 +817,10 @@ def run(worker,event,body):
                     if engine.status!="ready": engine._load_worker()
                     if engine.status!="ready": raise RuntimeError("Model initialization failed")
                     monitor.mark("shape_diagnostic")
-                    if body["diagnostic"]==COORDINATE_MODE:
+                    if body["diagnostic"]==FULL_SDPA_MODE:
+                        result,profile=full_sdpa_experiment(engine,directory,image,params,coordinate_data)
+                        prefix=profile.relative_to(store.root).as_posix()+"/"
+                    elif body["diagnostic"]==COORDINATE_MODE:
                         result=coordinate_shape_experiment(engine,directory,image,params,coordinate_data,monitor)
                         prefix=(directory/"coordinate-shape").relative_to(store.root).as_posix()+"/"
                     elif body["diagnostic"]=="capture-sparse":
@@ -647,6 +832,14 @@ def run(worker,event,body):
                             prefix=probe.directory.relative_to(store.root).as_posix()+"/"
                     if not engine._release_vram(offload_models=True):
                         raise RuntimeError("Worker cleanup failed")
+                if body["diagnostic"]==FULL_SDPA_MODE:
+                    # Only publish the real GLB after the existing budget gate.
+                    result["artifact"]=store.publish_glb(job,attempt,directory/"generation.tmp.glb")
+                    result["full_sdpa_status"]="completed"
+                    report_path=directory/result["full_sdpa_report"]
+                    full_report=json.loads(report_path.read_text())
+                    full_report.update(status="completed",artifact=result["artifact"],device_memory=monitor.report)
+                    publish_json(report_path,full_report)
                 output=dict(schema_version=SCHEMA_VERSION,status="diagnostic_completed",job_id=job,
                             attempt_id=attempt,request_fingerprint=fp,source_job_id=source,input_sha256=body["input_sha256"],
                             params=params.model_dump(),revision=os.getenv("SPATIALA_REVISION","unknown"),
