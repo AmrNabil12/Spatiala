@@ -65,7 +65,7 @@ class ExportQualityTests(unittest.TestCase):
         engine = Trellis2Engine()
         engine.status = "ready"
         engine.gpu_name, engine.vram_gb = 'NVIDIA L40', 47.5
-        engine._pipeline = SimpleNamespace(run=Mock(side_effect=RuntimeError("CUDA out of memory")))
+        engine._pipeline = SimpleNamespace(sparse_structure_sampler=Mock(), run=Mock(side_effect=RuntimeError("CUDA out of memory")))
         with tempfile.TemporaryDirectory() as folder:
             destination = Path(folder) / "mesh.glb"
             with self.assertRaisesRegex(RuntimeError, "out of memory"):

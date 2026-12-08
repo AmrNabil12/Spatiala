@@ -17,7 +17,8 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from unittest.mock import patch
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
@@ -141,6 +142,42 @@ def _clear_oom_traceback_frames(exc: BaseException) -> None:
 
 class GenerationMemoryError(RuntimeError):
     """Report the original failing stage through both worker endpoints."""
+
+
+@contextmanager
+def sparse_structure_attention(pipeline, pipeline_type, *, enabled=True):
+    """Use SDPA Math only for the 1536 sparse-flow sampler, under the GPU lock."""
+    if not enabled or pipeline_type != "1536_cascade":
+        yield
+        return
+    setting = os.getenv("SPATIALA_1536_SPARSE_SDPA", "1")
+    if setting not in ("0", "1"):
+        raise ValueError("SPATIALA_1536_SPARSE_SDPA must be 0 or 1")
+    if setting == "0":
+        yield
+        return
+    sampler = pipeline.sparse_structure_sampler
+    original = sampler.sample
+
+    def sample(*args, **kwargs):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+        from trellis2.modules.attention import config as attention
+        from trellis2.modules.sparse import config as sparse_config
+
+        previous = attention.BACKEND
+        if previous != "flash_attn" or sparse_config.ATTN != "flash_attn":
+            raise RuntimeError("1536 sparse SDPA requires original dense/sparse FlashAttention settings")
+        log.info("1536 cascade: SDPA Math enabled only for sparse-structure flow sampler")
+        attention.BACKEND = "sdpa"
+        try:
+            with sdpa_kernel(SDPBackend.MATH):
+                return original(*args, **kwargs)
+        finally:
+            attention.BACKEND = previous
+            log.info("1536 cascade: original dense/sparse FlashAttention restored")
+
+    with patch.object(sampler, "sample", sample):
+        yield
 
 
 class Trellis2Engine:
@@ -315,6 +352,7 @@ class Trellis2Engine:
         self, image: Image.Image, params: GenerationParams, out_path: Path,
         on_stage: Callable[[str], None] | None = None,
         profile_dir: Path | None = None, on_metadata=None,
+        *, use_sparse_sdpa: bool = True,
     ) -> Path:
         stage = "initializing"
         def update(name):
@@ -341,8 +379,9 @@ class Trellis2Engine:
                 session = profile_job(self, parent, params, _is_oom_like, honor_env=profile_dir is None)
             with session as probe:
                 try:
-                    output = self._run_once(image, params, out_path, params.pipeline_type, update, probe,
-                                            **({'on_metadata': on_metadata} if on_metadata else {}))
+                    with sparse_structure_attention(self._pipeline, params.pipeline_type, enabled=use_sparse_sdpa):
+                        output = self._run_once(image, params, out_path, params.pipeline_type, update, probe,
+                                                **({'on_metadata': on_metadata} if on_metadata else {}))
                     self._release_vram()
                     return output
                 except Exception as exc:

@@ -729,7 +729,8 @@ def full_sdpa_experiment(engine, directory, image, params, source):
             # This calls the existing production generation path, including its
             # normal GPU lock, profile, cleanup, adaptive resolution and exporter.
             engine.generate_glb(image, params, directory / "generation.tmp.glb",
-                                profile_dir=directory, on_metadata=metadata.update)
+                                profile_dir=directory, on_metadata=metadata.update,
+                                use_sparse_sdpa=False)  # This diagnostic already owns the scoped switch.
         assert_native("after_full_generation")
         if set(report["downstream_noise"]) != {"shape_low", "shape_high", "texture"}:
             raise RuntimeError("Missing native downstream noise evidence")
