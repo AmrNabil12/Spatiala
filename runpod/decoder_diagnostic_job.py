@@ -35,7 +35,7 @@ LOG=logging.getLogger(__name__)
 def validate_request(body):
     if set(body)!={"diagnostic","schema_version","client_job_id","source_job_id","input_sha256","params"}:
         raise ValueError("Invalid diagnostic request fields")
-    if body["diagnostic"] not in ("capture-shape","replay-shape") or type(body["schema_version"]) is not int or body["schema_version"]!=SCHEMA_VERSION:
+    if body["diagnostic"] not in ("capture-shape","replay-shape","capture-sparse") or type(body["schema_version"]) is not int or body["schema_version"]!=SCHEMA_VERSION:
         raise ValueError("Unsupported diagnostic request")
     job,source=identifier(body["client_job_id"]),identifier(body["source_job_id"])
     if job==source: raise ValueError("Use a new diagnostic job ID")
@@ -166,6 +166,198 @@ def shape_diagnosis(engine,probe,image,params,source_checkpoint=None,reference=N
         return result
 
 
+def sparse_experiment(engine, directory, image, params):
+    """Opt-in early-stage experiment. Never reaches shape sampling or mesh export."""
+    import torch
+    import torch.nn.functional as F
+    from trellis2.modules.attention import config as attention
+    from torch.nn.attention import sdpa_kernel, SDPBackend
+    from importlib.metadata import version, PackageNotFoundError
+    try: flash_version = version("flash_attn")
+    except PackageNotFoundError: flash_version = "unknown"
+
+    p = engine._pipeline
+    out = directory / "sparse-experiment"
+    out.mkdir(exist_ok=False)
+    expected_weights = {
+        "sparse_structure_flow_model": "b135555065cb7056f4c766995269532160c70c7782e486f8a9dc0b807974b1fb",
+        "sparse_structure_decoder": "6e0ebdd0d32f5b17c5645f46b3cc005c84b36134158c07d1323e37465a3d273c",
+    }
+    expected_coords = "35f652a59ef5f00fec118338eca7afb805931f71ea7911d144d3268d08a073b0"
+    expected_cond = {"cond": "4447ccbf8107308cafa45d7736be719ef06734a0b73d61234de926ce8e2f4800",
+                     "neg_cond": "558257766e1da93e1d5c921c5a72f7ae37f7ccbbefc7aa313f3b464ab51120b3"}
+    flow = p.models["sparse_structure_flow_model"]
+    decoder = p.models["sparse_structure_decoder"]
+    sampler = p.sparse_structure_sampler
+    original_sample = sampler.sample
+    original_sparse = p.sample_sparse_structure
+    original_cond = p.get_cond
+    original_backend = attention.BACKEND
+    report = dict(status="starting", historical_job="e7941fa655494b1b99a3d53945eab3b4",
+                  torch=torch.__version__, gpu=torch.cuda.get_device_name(), backend=original_backend,
+                  cuda=torch.version.cuda, cudnn=torch.backends.cudnn.version(),
+                  flash_attn=flash_version,
+                  tf32_matmul=torch.backends.cuda.matmul.allow_tf32,
+                  tf32_cudnn=torch.backends.cudnn.allow_tf32,
+                  matmul_precision=torch.get_float32_matmul_precision(),
+                  deterministic=torch.are_deterministic_algorithms_enabled(),
+                  cudnn_benchmark=torch.backends.cudnn.benchmark,
+                  cudnn_deterministic=torch.backends.cudnn.deterministic,
+                  sdpa_variant="math-only", runs={}, comparisons={}, weights={})
+    def save():
+        publish_json(out / "report.json", report)
+    def host(t):
+        return t.detach().cpu().contiguous().clone()
+    def arr(t):
+        return host(t).numpy()
+    def coords_from(logits):
+        if tuple(logits.shape) != (1, 1, 64, 64, 64) or not torch.isfinite(logits).all():
+            raise RuntimeError("Unexpected or nonfinite occupancy logits")
+        pooled = F.max_pool3d(logits.float(), 2, 2, 0)
+        coords = torch.argwhere(F.max_pool3d((logits > 0).float(), 2, 2, 0) > .5)[:, [0,2,3,4]].int()
+        return coords, pooled
+    def history(result, data):
+        if len(result.pred_x_t) != 12 or len(result.pred_x_0) != 12:
+            raise RuntimeError("Expected 12 sampler steps")
+        for i, (xt, x0) in enumerate(zip(result.pred_x_t, result.pred_x_0), 1):
+            data[f"step_{i:02d}_xt"] = arr(xt)
+            data[f"step_{i:02d}_x0"] = arr(x0)
+        data["latent"] = arr(result.samples)
+    def persist(label, data):
+        for k, v in data.items():
+            if not np.isfinite(v).all(): raise RuntimeError(f"Nonfinite {label}/{k}")
+        path = out / (label + ".npz")
+        np.savez_compressed(path, **data)
+        report["runs"][label] = dict(file=path.name, file_sha256=file_hash(path),
+            tensors={k:fingerprint_value(torch.from_numpy(v)) for k,v in data.items()},
+            coordinate_count=len(data["coords"]))
+        save()
+    def compare(base, other):
+        metrics = {}
+        for k in ("noise", *[f"step_{i:02d}_{s}" for i in range(1,13) for s in ("xt","x0")], "latent", "dense_logits", "pooled_logits"):
+            a,b = base[k],other[k]
+            delta = a.astype(np.float64)-b.astype(np.float64)
+            metrics[k] = dict(exact=bool(np.array_equal(a,b)), max_abs=float(np.max(np.abs(delta))),
+                relative_l2=float(np.linalg.norm(delta.ravel())/max(np.linalg.norm(a.astype(np.float64).ravel()),1e-30)),
+                sign_mismatches=int(np.count_nonzero((a>0)!=(b>0))))
+        a,b = set(map(tuple,base["coords"].tolist())),set(map(tuple,other["coords"].tolist()))
+        def rows(s):
+            return [dict(coord=list(c),baseline_logit=float(base["pooled_logits"][c[0],0,c[1],c[2],c[3]]),
+                         variant_logit=float(other["pooled_logits"][c[0],0,c[1],c[2],c[3]])) for c in sorted(s)]
+        return dict(tensors=metrics, ordered_coords_exact=bool(np.array_equal(base["coords"],other["coords"])),
+                    added=rows(b-a),missing=rows(a-b),intersection=len(a&b),union=len(a|b))
+    class CaptureComplete(Exception): pass
+    baseline = {}
+    conditions = {}
+    capture = {}
+    def get_cond(*args, **kwargs):
+        result = original_cond(*args, **kwargs)
+        resolution = args[1] if len(args)>1 else kwargs["resolution"]
+        conditions[int(resolution)] = {k:host(v) for k,v in result.items()}
+        return result
+    def sample(model, noise, **kwargs):
+        if model is not flow: raise RuntimeError("Unexpected sampler model")
+        if capture: raise RuntimeError("Unexpected duplicate sparse sampler call")
+        capture.update(noise=host(noise), cpu_rng=torch.get_rng_state().clone(),
+                       cuda_rng=torch.cuda.get_rng_state().clone(),
+                       kwargs={k:host(v) if torch.is_tensor(v) else v for k,v in kwargs.items()})
+        baseline["noise"] = arr(noise)
+        result = original_sample(model, noise, **kwargs)
+        history(result, baseline)
+        return result
+    def decoder_hook(module, inputs, output):
+        if not np.array_equal(arr(inputs[0]),baseline["latent"]):
+            raise RuntimeError("Decoder input differs from captured terminal latent")
+        baseline["dense_logits"] = arr(output)
+        _, pooled = coords_from(output)
+        baseline["pooled_logits"] = arr(pooled)
+    def capture_sparse(*args, **kwargs):
+        coords = original_sparse(*args, **kwargs)
+        baseline["coords"] = arr(coords)
+        capture["after_cpu_rng"] = torch.get_rng_state().clone()
+        capture["after_cuda_rng"] = torch.cuda.get_rng_state().clone()
+        raise CaptureComplete()
+    try:
+        if not p.low_vram or original_backend != "flash_attn":
+            raise RuntimeError("Expected original low-VRAM FlashAttention worker")
+        for name,expected in expected_weights.items():
+            records = {k:fingerprint_value(v) for k,v in sorted(p.models[name].state_dict().items())}
+            actual = hashlib.sha256(json.dumps(records,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            report["weights"][name] = dict(expected=expected,actual=actual,exact=actual==expected,records=records)
+        save()
+        if not all(v["exact"] for v in report["weights"].values()):
+            raise RuntimeError("Historical sparse model fingerprints differ; no variants run")
+        with torch.no_grad(), ExitStack() as stack:
+            stack.enter_context(patch.object(p,"get_cond",get_cond))
+            stack.enter_context(patch.object(p,"sample_sparse_structure",capture_sparse))
+            stack.enter_context(patch.object(sampler,"sample",sample))
+            hook = decoder.register_forward_hook(decoder_hook)
+            stack.callback(hook.remove)
+            try:
+                p.run(image,seed=params.seed,preprocess_image=params.preprocess_image,pipeline_type=params.pipeline_type)
+            except CaptureComplete:
+                pass
+            else:
+                raise RuntimeError("Sparse capture failed to stop at boundary")
+        if set(conditions) != {512,1024}: raise RuntimeError("Both original conditioning tensors required")
+        if any(not torch.equal(capture["kwargs"][k],v) for k,v in conditions[512].items()):
+            raise RuntimeError("Sampler conditioning differs from captured 512 conditioning")
+        if not np.array_equal(baseline["coords"], arr(coords_from(torch.from_numpy(baseline["dense_logits"]))[0])):
+            raise RuntimeError("Original occupancy extraction differs from captured logits")
+        np.savez_compressed(out/"conditioning-and-rng.npz", **{f"cond_{r}_{k}":arr(v) for r,c in conditions.items() for k,v in c.items()},
+                            **{k:arr(capture[k]) for k in ("cpu_rng","cuda_rng","after_cpu_rng","after_cuda_rng")})
+        report["conditioning_file_sha256"] = file_hash(out/"conditioning-and-rng.npz")
+        report["conditioning"] = {str(r):{k:fingerprint_value(v) for k,v in c.items()} for r,c in conditions.items()}
+        report["sampler_params"] = {k:v for k,v in capture["kwargs"].items() if not torch.is_tensor(v)}
+        report["historical_match"] = dict(coords=fingerprint_value(torch.from_numpy(baseline["coords"]))["sha256"]==expected_coords,
+            conditioning=all(report["conditioning"]["512"][k]["sha256"]==v for k,v in expected_cond.items()))
+        persist("baseline",baseline)
+        if not all(report["historical_match"].values()):
+            report["status"]="baseline_mismatch"; save(); return dict(sparse_status=report["status"],variants=0)
+        # Restore the identical actual input tensors and RNG for each replay.
+        def replay(label, math_attention=False):
+            data={"noise":arr(capture["noise"])}
+            torch.set_rng_state(capture["cpu_rng"])
+            torch.cuda.set_rng_state(capture["cuda_rng"])
+            attention.BACKEND="sdpa" if math_attention else original_backend
+            flow.to(p.device)
+            try:
+                kwargs={k:v.to(p.device) if torch.is_tensor(v) else v for k,v in capture["kwargs"].items()}
+                with torch.no_grad(), ExitStack() as stack:
+                    if math_attention: stack.enter_context(sdpa_kernel(SDPBackend.MATH))
+                    result=original_sample(flow,capture["noise"].to(p.device).clone(),**kwargs)
+                    history(result,data)
+                    latent=result.samples
+            finally:
+                flow.cpu()
+            decoder.to(p.device)
+            try:
+                with torch.no_grad():
+                    logits=decoder(latent); coords,pooled=coords_from(logits)
+                    data.update(dense_logits=arr(logits),pooled_logits=arr(pooled),coords=arr(coords))
+            finally:
+                decoder.cpu()
+            torch.cuda.synchronize()
+            persist(label,data)
+            report["comparisons"][label]=compare(baseline,data);save()
+            return data
+        repeat=replay("native-repeat")
+        if not all(v["exact"] for v in report["comparisons"]["native-repeat"]["tensors"].values()) or not report["comparisons"]["native-repeat"]["ordered_coords_exact"]:
+            report["status"]="native_repeat_mismatch";save();return dict(sparse_status=report["status"],variants=0)
+        del repeat
+        replay("sdpa-math",math_attention=True)
+        report["status"]="completed";save()
+        return dict(sparse_status=report["status"],variants=1)
+    except Exception as exc:
+        report["status"]="failed";report["error"]=str(exc);save();raise
+    finally:
+        attention.BACKEND=original_backend
+        if "after_cpu_rng" in capture:
+            torch.set_rng_state(capture["after_cpu_rng"])
+            torch.cuda.set_rng_state(capture["after_cuda_rng"])
+        flow.cpu();decoder.cpu()
+
+
 def run(worker,event,body):
     if os.getenv("SPATIALA_DECODER_DIAGNOSTICS")!="1":
         raise ValueError("Explicit diagnostic mode is disabled")
@@ -184,7 +376,7 @@ def run(worker,event,body):
         store.headroom(minimum=2*1024**3)
         source_job=store.job(source)
         checkpoint=None; image=None; reference=None
-        if body["diagnostic"]=="capture-shape":
+        if body["diagnostic"] in ("capture-shape","capture-sparse"):
             manifest=json.loads((source_job/"manifest.json").read_text())
             source_path=source_job/"input.png"
             if not source_path.resolve().is_relative_to(store.root) or source_path.stat().st_size>32*1024**2:
@@ -216,9 +408,13 @@ def run(worker,event,body):
                     if engine.status!="ready": engine._load_worker()
                     if engine.status!="ready": raise RuntimeError("Model initialization failed")
                     monitor.mark("shape_diagnostic")
-                    with profile_job(engine,directory,params,_is_oom_like,honor_env=False) as probe:
-                        result=shape_diagnosis(engine,probe,image,params,checkpoint,reference)
-                        prefix=probe.directory.relative_to(store.root).as_posix()+"/"
+                    if body["diagnostic"]=="capture-sparse":
+                        result=sparse_experiment(engine,directory,image,params)
+                        prefix=(directory/"sparse-experiment").relative_to(store.root).as_posix()+"/"
+                    else:
+                        with profile_job(engine,directory,params,_is_oom_like,honor_env=False) as probe:
+                            result=shape_diagnosis(engine,probe,image,params,checkpoint,reference)
+                            prefix=probe.directory.relative_to(store.root).as_posix()+"/"
                     if not engine._release_vram(offload_models=True):
                         raise RuntimeError("Worker cleanup failed")
                 output=dict(schema_version=SCHEMA_VERSION,status="diagnostic_completed",job_id=job,

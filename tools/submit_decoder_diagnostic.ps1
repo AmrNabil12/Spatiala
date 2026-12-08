@@ -2,7 +2,7 @@ param(
   [Parameter(Mandatory=$true)][string]$EndpointId,
   [Parameter(Mandatory=$true)][string]$SourceJob,
   [Parameter(Mandatory=$true)][string]$InputSha256,
-  [ValidateSet("capture-shape","replay-shape")][string]$Mode="capture-shape",
+  [ValidateSet("capture-shape","replay-shape","capture-sparse")][string]$Mode="capture-shape",
   [string]$ApiKey=$env:SPATIALA_RUNPOD_1536_API_KEY
 )
 $ErrorActionPreference="Stop"
