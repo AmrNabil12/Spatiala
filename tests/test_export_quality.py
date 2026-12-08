@@ -23,8 +23,9 @@ class ExportQualityTests(unittest.TestCase):
         factory = SimpleNamespace(from_pretrained=Mock(return_value=pipeline))
         torch_stub = SimpleNamespace(cuda=SimpleNamespace(
             is_available=lambda: True,
+            device_count=lambda: 1,
             get_device_properties=lambda device: SimpleNamespace(
-                name="96 GB test GPU", total_memory=96 * 1024**3,
+                name="NVIDIA L40", total_memory=48 * 1024**3,
             ),
         ))
         modules = {
@@ -36,6 +37,7 @@ class ExportQualityTests(unittest.TestCase):
         engine = Trellis2Engine()
         with patch.dict(sys.modules, modules), patch.dict(os.environ, {
             "TRELLIS2_LEGACY_PROCESSING": "1", "TRELLIS2_LOW_VRAM": "1",
+            "SPATIALA_MEMORY_ONLY": "0",
         }):
             engine._load_worker()
         self.assertEqual(engine.status, "ready")
@@ -48,14 +50,22 @@ class ExportQualityTests(unittest.TestCase):
         self.assertFalse(pipeline.low_vram)
         pipeline.cuda.assert_called_once_with()
         factory.from_pretrained.assert_called_once_with(engine.model_id)
+        with torch.no_grad():
+            shape_reference = shape(features).clone()
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, {"SPATIALA_MEMORY_ONLY": "1"}):
+            engine._load_worker()
+        self.assertEqual(engine.status, "ready")
+        self.assertTrue(all(p.requires_grad for p in shape.parameters()))
+        with torch.no_grad():
+            self.assertTrue(torch.equal(shape_reference.view(torch.uint8), shape(features).view(torch.uint8)))
 
     def test_inference_failure_keeps_the_requested_pipeline(self):
         from runpod.server import GenerationParams, Trellis2Engine
 
         engine = Trellis2Engine()
         engine.status = "ready"
-        engine.vram_gb = 95.5
-        engine._pipeline = SimpleNamespace(run=Mock(side_effect=RuntimeError("CUDA out of memory")))
+        engine.gpu_name, engine.vram_gb = 'NVIDIA L40', 47.5
+        engine._pipeline = SimpleNamespace(sparse_structure_sampler=Mock(), run=Mock(side_effect=RuntimeError("CUDA out of memory")))
         with tempfile.TemporaryDirectory() as folder:
             destination = Path(folder) / "mesh.glb"
             with self.assertRaisesRegex(RuntimeError, "out of memory"):
@@ -69,7 +79,7 @@ class ExportQualityTests(unittest.TestCase):
 
         engine = Trellis2Engine()
         engine.status = "ready"
-        engine.vram_gb = 95
+        engine.gpu_name, engine.vram_gb = 'NVIDIA L40', 47.5
         mesh = SimpleNamespace(faces=[], vertices=[], coords=[], attrs=[], layout={},
                                voxel_size=1 / 1408, simplify=Mock())
         engine._pipeline = Mock()
@@ -95,7 +105,7 @@ class ExportQualityTests(unittest.TestCase):
         for pipeline in ('512', '1024', '1024_cascade'):
             with self.subTest(pipeline=pipeline), tempfile.TemporaryDirectory() as folder:
                 engine = Trellis2Engine()
-                engine.status, engine.vram_gb = 'ready', 24
+                engine.status, engine.gpu_name, engine.vram_gb = 'ready', 'NVIDIA GeForce RTX 4090', 23.5
                 mesh = SimpleNamespace(vertices=[], faces=[], coords=[], attrs=[], layout={},
                                        voxel_size=1 / 1024, simplify=Mock())
                 engine._pipeline = Mock()
@@ -147,3 +157,29 @@ class ExportQualityTests(unittest.TestCase):
         )
         self.assertEqual(stages, ["diffusion_inference", "simplifying_mesh",
                                   "baking_textures", "exporting_glb"])
+
+
+    def test_vanilla_export_keeps_original_geometry_arguments(self):
+        from runpod.server import GenerationParams, Trellis2Engine
+        engine = Trellis2Engine()
+        engine.status, engine.gpu_name, engine.vram_gb = 'ready', 'NVIDIA L40', 47.5
+        mesh = SimpleNamespace(vertices=[], faces=[], coords=[], attrs=[], layout={},
+                               voxel_size=1/1408, simplify=Mock())
+        engine._pipeline = Mock()
+        engine._pipeline.run.return_value = [mesh]
+        stock = Mock()
+        stock.return_value.export.side_effect = lambda path, **kw: Path(path).write_bytes(b'glb')
+        recovered = Mock()
+        engine._o_voxel = SimpleNamespace(postprocess=SimpleNamespace(to_glb=recovered))
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"SPATIALA_VANILLA_EXPORT":"1"}), patch.dict(sys.modules, {"o_voxel.postprocess_upstream": SimpleNamespace(to_glb=stock)}):
+            engine.generate_glb(None, GenerationParams(pipeline_type="1536_cascade"), Path(folder)/"mesh.glb")
+        engine._pipeline.run.assert_called_once_with(None, seed=42, preprocess_image=True, pipeline_type="1536_cascade")
+        mesh.simplify.assert_called_once_with(16_777_216)
+        recovered.assert_not_called()
+        self.assertNotIn("check_material_support",stock.call_args.kwargs)
+        self.assertIs(stock.call_args.kwargs["vertices"],mesh.vertices)
+        self.assertIs(stock.call_args.kwargs["faces"],mesh.faces)
+        self.assertEqual(stock.call_args.kwargs["voxel_size"],1/1408)
+        self.assertTrue(stock.call_args.kwargs["remesh"])
+        self.assertEqual(stock.call_args.kwargs["remesh_band"],1.0)
+        self.assertEqual(stock.call_args.kwargs["remesh_project"],0.0)

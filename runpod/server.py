@@ -17,7 +17,8 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from unittest.mock import patch
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol
@@ -143,6 +144,42 @@ class GenerationMemoryError(RuntimeError):
     """Report the original failing stage through both worker endpoints."""
 
 
+@contextmanager
+def sparse_structure_attention(pipeline, pipeline_type, *, enabled=True):
+    """Use SDPA Math only for the 1536 sparse-flow sampler, under the GPU lock."""
+    if not enabled or pipeline_type != "1536_cascade":
+        yield
+        return
+    setting = os.getenv("SPATIALA_1536_SPARSE_SDPA", "1")
+    if setting not in ("0", "1"):
+        raise ValueError("SPATIALA_1536_SPARSE_SDPA must be 0 or 1")
+    if setting == "0":
+        yield
+        return
+    sampler = pipeline.sparse_structure_sampler
+    original = sampler.sample
+
+    def sample(*args, **kwargs):
+        from torch.nn.attention import sdpa_kernel, SDPBackend
+        from trellis2.modules.attention import config as attention
+        from trellis2.modules.sparse import config as sparse_config
+
+        previous = attention.BACKEND
+        if previous != "flash_attn" or sparse_config.ATTN != "flash_attn":
+            raise RuntimeError("1536 sparse SDPA requires original dense/sparse FlashAttention settings")
+        log.info("1536 cascade: SDPA Math enabled only for sparse-structure flow sampler")
+        attention.BACKEND = "sdpa"
+        try:
+            with sdpa_kernel(SDPBackend.MATH):
+                return original(*args, **kwargs)
+        finally:
+            attention.BACKEND = previous
+            log.info("1536 cascade: original dense/sparse FlashAttention restored")
+
+    with patch.object(sampler, "sample", sample):
+        yield
+
+
 class Trellis2Engine:
     """Load the upstream model and serialize inference on one CUDA worker."""
 
@@ -253,7 +290,7 @@ class Trellis2Engine:
             from .gpu_policy import validate_device
         else:
             from gpu_policy import validate_device
-        validate_device(self.gpu_name, int(self.vram_gb * 1024**3))
+        validate_device(self.gpu_name, int(self.vram_gb * 1024**3), pipeline_type=pipeline_type)
 
     def _run_once(
         self, image: Image.Image, params: GenerationParams, out_path: Path,
@@ -287,14 +324,21 @@ class Trellis2Engine:
             # Microsoft example.py applies this face limit before GLB export.
             call("simplifying_mesh", mesh.simplify, 16_777_216)
             emit("baking_textures")
-            glb = call("9.to_glb", self._o_voxel.postprocess.to_glb,
+            # Explicit validation-only switch to the exact unpatched upstream
+            # exporter. Both paths use the same original geometry operators.
+            vanilla_export = os.getenv("SPATIALA_VANILLA_EXPORT", "0") == "1"
+            exporter = self._o_voxel.postprocess.to_glb
+            if vanilla_export:
+                from o_voxel.postprocess_upstream import to_glb as exporter
+            log.info("Export material path: %s", "vanilla upstream" if vanilla_export else "material recovery")
+            glb = call("9.to_glb", exporter,
                 vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs,
                 coords=mesh.coords, attr_layout=mesh.layout, voxel_size=mesh.voxel_size,
                 aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
                 decimation_target=params.decimation_target, texture_size=params.texture_size,
                 remesh=params.remesh, remesh_band=params.remesh_band,
                 remesh_project=params.remesh_project, verbose=True,
-                **({"check_material_support": True} if pipeline_type == "1536_cascade" else {}),
+                **({"check_material_support": True} if pipeline_type == "1536_cascade" and not vanilla_export else {}),
             )
             emit("exporting_glb")
             call("exporting_glb", glb.export, str(temporary), extension_webp=params.extension_webp)
@@ -308,6 +352,7 @@ class Trellis2Engine:
         self, image: Image.Image, params: GenerationParams, out_path: Path,
         on_stage: Callable[[str], None] | None = None,
         profile_dir: Path | None = None, on_metadata=None,
+        *, use_sparse_sdpa: bool = True,
     ) -> Path:
         stage = "initializing"
         def update(name):
@@ -334,8 +379,9 @@ class Trellis2Engine:
                 session = profile_job(self, parent, params, _is_oom_like, honor_env=profile_dir is None)
             with session as probe:
                 try:
-                    output = self._run_once(image, params, out_path, params.pipeline_type, update, probe,
-                                            **({'on_metadata': on_metadata} if on_metadata else {}))
+                    with sparse_structure_attention(self._pipeline, params.pipeline_type, enabled=use_sparse_sdpa):
+                        output = self._run_once(image, params, out_path, params.pipeline_type, update, probe,
+                                                **({'on_metadata': on_metadata} if on_metadata else {}))
                     self._release_vram()
                     return output
                 except Exception as exc:

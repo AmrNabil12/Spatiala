@@ -33,10 +33,16 @@ class RunpodQueueClient:
         self.settings, self.volume = settings, volume
         self.http = http_client
 
-    def _api(self, method, route, **kwargs):
+    def _validate_config(self):
         s = self.settings
         if not re.fullmatch(r'[a-zA-Z0-9_-]{8,64}', s.endpoint_id) or not s.api_key:
-            raise ValueError('Configure SPATIALA_RUNPOD_ENDPOINT_ID and RUNPOD_API_KEY for the queue')
+            endpoint_var = ('SPATIALA_RUNPOD_1536_ENDPOINT_ID' if s.pipeline_type == '1536_cascade'
+                            else 'SPATIALA_RUNPOD_ENDPOINT_ID')
+            raise ValueError(f'Configure {endpoint_var} and a queue API key (RUNPOD_API_KEY or route-specific key)')
+
+    def _api(self, method, route, **kwargs):
+        self._validate_config()
+        s = self.settings
         address = f'https://api.runpod.ai/v2/{s.endpoint_id}/{route}'
         headers = {'Authorization': 'Bearer ' + s.api_key}
         if self.http is not None:
@@ -48,14 +54,32 @@ class RunpodQueueClient:
         response.raise_for_status()
         return response.json()
 
+    def execution_timeout_ms(self):
+        # The worker endpoint's execution timeout must also allow this value.
+        # Keep standard jobs at their existing limit unless explicitly configured.
+        key = ('SPATIALA_RUNPOD_1536_EXECUTION_TIMEOUT_SECONDS'
+               if self.settings.pipeline_type == '1536_cascade'
+               else 'SPATIALA_RUNPOD_EXECUTION_TIMEOUT_SECONDS')
+        value = os.getenv(key, '1800')
+        try:
+            seconds = int(value)
+        except ValueError as error:
+            raise ValueError(f'{key} must be an integer from 60 to 3600 seconds') from error
+        if not 60 <= seconds <= 3600:
+            raise ValueError(f'{key} must be an integer from 60 to 3600 seconds')
+        return seconds * 1000
+
     def submit(self, image, params, receipt_path, name, input_path):
+        self._validate_config()
+        execution_timeout = self.execution_timeout_ms()
         job_id = uuid.uuid4().hex
         sha = sha256_file(image)
         fp = fingerprint(sha, params)
         receipt = {'schema_version': SCHEMA_VERSION, 'client_job_id': job_id,
                    'input_sha256': sha, 'params': params, 'request_fingerprint': fp,
                    'name': name, 'input_path': str(input_path), 'state': 'STAGED',
-                   'endpoint_id': self.settings.endpoint_id}
+                   'endpoint_id': self.settings.endpoint_id,
+                   'execution_timeout_ms': execution_timeout}
         # Persist identity before staging/submission so Ctrl-C never loses it.
         save_receipt(receipt_path, receipt)
         self.volume.upload(f'queue-jobs/{job_id}/input.png', image)
@@ -65,7 +89,7 @@ class RunpodQueueClient:
             result = self._api('POST', 'run', json={'input': {
                 'schema_version': SCHEMA_VERSION, 'client_job_id': job_id,
                 'input_sha256': sha, 'params': params},
-                'policy': {'executionTimeout': 1800000, 'ttl': 86400000}})
+                'policy': {'executionTimeout': execution_timeout, 'ttl': 86400000}})
             queue_id = result['id']
             if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', queue_id):
                 raise ValueError('Invalid queue ID')
@@ -109,7 +133,7 @@ class RunpodQueueClient:
                     raise
                 if error.response.status_code != 404 and error.response.status_code < 500:
                     raise
-                status = 'UNKNOWN'
+                status = 'UNKNOWN' if error.response.status_code == 404 else 'UNREACHABLE'
             except httpx.TransportError:
                 status = 'UNREACHABLE'
             progress = self.volume.json(f"queue-jobs/{receipt['client_job_id']}/status.json")
@@ -124,6 +148,8 @@ class RunpodQueueClient:
                 if time.monotonic() - terminal_since > min(60, self.settings.timeout_seconds):
                     raise RuntimeError(f'Queue job is {status} without a valid durable completion. '
                                        'Keep the receipt; do not regenerate to retry a download.')
+            else:
+                terminal_since = None
             if time.monotonic() >= deadline:
                 raise TimeoutError('Queue wait timed out; the job was not cancelled. Resume using the receipt.')
             time.sleep(max(.05, min(self.settings.poll_interval, 30)))

@@ -10,7 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from fastapi.testclient import TestClient
@@ -338,63 +338,6 @@ class TestLocalClientAndIntegration(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_missing_pod_url_raises(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(ValueError):
-                Trellis2RemoteReconstructor(Trellis2Settings(enhance_2d=False, pod_url=""))
-
-    def test_client_against_fastapi_app(self) -> None:
-        engine = FakeEngine(status="ready")
-        app = create_app(
-            engine=engine,
-            jobs_dir=self.root / "server_jobs",
-            api_key="pod-secret",
-            autoload=False,
-        )
-        img_path = self.root / "chair photo.png"
-        img_path.write_bytes(_make_png_bytes())
-        out_root = self.root / "output"
-
-        with TestClient(app, base_url="http://testserver") as client:
-            settings = Trellis2Settings(enhance_2d=False,
-                pod_url="http://testserver",
-                api_key="pod-secret",
-                pipeline_type="1024",
-                seed=7,
-                poll_interval=0.01,
-                timeout_seconds=10.0,
-            )
-            reconstructor = Trellis2RemoteReconstructor(settings, http_client=client)
-
-            health = reconstructor.health()
-            self.assertEqual(health["status"], "ready")
-
-            results = reconstructor.reconstruct_many([img_path], output_root=out_root)
-            self.assertEqual(len(results), 1)
-            res = results[0]
-            self.assertEqual(res.name, "chair_photo")
-            self.assertTrue(res.glb_path.is_file())
-            self.assertEqual(res.glb_path.read_bytes(), DUMMY_GLB_BYTES)
-            self.assertTrue(res.input_path.is_file())
-            self.assertEqual(res.input_path.read_bytes(), img_path.read_bytes())
-
-        # Failure propagation when engine errors during generation
-        fail_app = create_app(
-            engine=FakeEngine(status="ready", fail_generation=True),
-            jobs_dir=self.root / "fail_jobs",
-            api_key="",
-            autoload=False,
-        )
-        with TestClient(fail_app, base_url="http://testserver") as fail_client:
-            reconstructor = Trellis2RemoteReconstructor(
-                Trellis2Settings(enhance_2d=False, pod_url="http://testserver", poll_interval=0.01),
-                http_client=fail_client,
-            )
-            with self.assertRaises(RuntimeError) as ctx:
-                reconstructor.reconstruct(img_path, self.root / "fail_out")
-            self.assertIn("Simulated CUDA OOM", str(ctx.exception))
-
-
     def test_generate_cli_parse_args(self) -> None:
         import generate
 
@@ -412,8 +355,8 @@ class TestLocalClientAndIntegration(unittest.TestCase):
                 "generate.py",
                 "--backend",
                 "trellis2",
-                "--pod-url",
-                "https://abc-8000.proxy.runpod.net",
+                "--endpoint-id",
+                "abc123456789",
                 "--pipeline-type",
                 "1536_cascade",
                 "--seed",
@@ -432,7 +375,7 @@ class TestLocalClientAndIntegration(unittest.TestCase):
         ):
             args = generate.parse_args()
             self.assertEqual(args.backend, "trellis2")
-            self.assertEqual(args.pod_url, "https://abc-8000.proxy.runpod.net")
+            self.assertEqual(args.endpoint_id, "abc123456789")
             self.assertEqual(args.pipeline_type, "1536_cascade")
             self.assertEqual(args.seed, 99)
             self.assertEqual(args.decimation_target, 500_000)
@@ -573,196 +516,24 @@ class TestLocalClientAndIntegration(unittest.TestCase):
 
         with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
             reconstructor = Trellis2RemoteReconstructor(
-                Trellis2Settings(enhance_2d=False, pod_url="https://endpoint.api.runpod.ai", api_key="rpa_test_key"),
-                http_client=mock_client,
+                Trellis2Settings(enhance_2d=False, endpoint_id="testendpoint123", api_key="rpa_test_key"),
+                http_client=mock_client, volume_store=Mock(),
             )
             payload = reconstructor.health()
 
         self.assertEqual(payload, {"status": "ready"})
         self.assertEqual(captured_headers.get("authorization"), "Bearer rpa_test_key")
 
-    def test_client_retries_submit_on_timeout_and_503(self) -> None:
-        img_path = self.root / "pc.png"
-        img_path.write_bytes(_make_png_bytes())
-        out_dir = self.root / "out_retry"
-
-        submit_attempts = {"count": 0}
-        poll_attempts = {"count": 0}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.method == "POST" and request.url.path == "/jobs":
-                submit_attempts["count"] += 1
-                if submit_attempts["count"] == 1:
-                    raise httpx.ReadTimeout("simulated gateway timeout", request=request)
-                if submit_attempts["count"] == 2:
-                    return httpx.Response(400, text="failed to assign worker")
-                if submit_attempts["count"] == 3:
-                    return httpx.Response(503, json={"detail": "TRELLIS.2 is still loading"})
-                if submit_attempts["count"] == 4:
-                    return httpx.Response(502, text="<!DOCTYPE html><html><body>502 Bad gateway</body></html>")
-                return httpx.Response(
-                    202,
-                    json={
-                        "job_id": "abc123def456",
-                        "status": "loading_weights",
-                        "stage": "downloading_or_loading_weights",
-                    },
-                )
-            if request.method == "GET" and request.url.path == "/jobs/abc123def456":
-                poll_attempts["count"] += 1
-                if poll_attempts["count"] == 1:
-                    return httpx.Response(502, text="<!DOCTYPE html><html><body>502 Bad gateway</body></html>")
-                if poll_attempts["count"] == 2:
-                    return httpx.Response(400, text="failed to assign worker")
-                return httpx.Response(200, json={"job_id": "abc123def456", "status": "completed"})
-            if request.method == "GET" and request.url.path == "/jobs/abc123def456/glb":
-                return httpx.Response(200, content=DUMMY_GLB_BYTES)
-            return httpx.Response(404)
-
-        with patch("pipeline.trellis2_client.time.sleep", return_value=None):
-            with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
-                reconstructor = Trellis2RemoteReconstructor(
-                    Trellis2Settings(enhance_2d=False,
-                        pod_url="https://endpoint.api.runpod.ai",
-                        api_key="rpa_test_key",
-                        poll_interval=0.1,
-                        timeout_seconds=30.0,
-                    ),
-                    http_client=mock_client,
-                )
-                result = reconstructor.reconstruct(img_path, out_dir)
-
-        self.assertEqual(submit_attempts["count"], 5)
-        self.assertEqual(poll_attempts["count"], 3)
-        self.assertEqual(result.glb_path.read_bytes(), DUMMY_GLB_BYTES)
-
-        html_resp = httpx.Response(502, text="<!DOCTYPE html><html><body>Bad gateway</body></html>")
-        with self.assertRaises(RuntimeError) as ctx:
-            Trellis2RemoteReconstructor._raise_for_status(html_resp, "health check")
-        self.assertNotIn("<html>", str(ctx.exception).lower())
-        self.assertIn("HTML error page", str(ctx.exception))
-
     def test_start_sh_uses_lf_and_prefers_runpod_volume(self) -> None:
         raw = (PROJECT_ROOT / "runpod" / "start.sh").read_bytes()
         self.assertNotIn(b"\r", raw)
         text = raw.decode("utf-8")
         self.assertIn("/runpod-volume", text)
-        self.assertIn("/workspace", text)
-        self.assertLess(text.index("/runpod-volume"), text.index("/workspace"))
+        self.assertNotIn("/workspace", text)
+        self.assertIn("exec python /app/queue_handler.py", text)
+        self.assertNotIn("exec uvicorn", text)
         self.assertIn("TRITON_CACHE_DIR", text)
         self.assertIn("FLEX_GEMM_AUTOTUNE_CACHE_PATH", text)
-
-
-    def test_client_resets_deadline_for_cold_start_and_inference_phases(self) -> None:
-        img_path = self.root / "cold.png"
-        img_path.write_bytes(_make_png_bytes())
-        out_dir = self.root / "out_cold"
-
-        clock = {"now": 1000.0}
-        submit_calls = {"n": 0}
-        poll_calls = {"n": 0}
-
-        def fake_monotonic() -> float:
-            return clock["now"]
-
-        def fake_sleep(dt: float) -> None:
-            clock["now"] += dt
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.method == "POST" and request.url.path == "/jobs":
-                submit_calls["n"] += 1
-                if submit_calls["n"] <= 2:
-                    # Simulate 0.75s + 1.0s sleep + 0.75s = 2.5s of cold image pull (< 3.0s phase timeout)
-                    clock["now"] += 0.75
-                    raise httpx.ReadTimeout("worker booting", request=request)
-                return httpx.Response(
-                    202,
-                    json={"job_id": "deadbeef1234", "status": "loading_weights", "stage": "downloading"},
-                )
-            if request.method == "GET" and request.url.path == "/jobs/deadbeef1234":
-                poll_calls["n"] += 1
-                if poll_calls["n"] <= 2:
-                    # Simulate 2.4s of weight loading (cumulative > 4.9s > 3.0s single timeout!)
-                    clock["now"] += 1.2
-                    return httpx.Response(
-                        200,
-                        json={"job_id": "deadbeef1234", "status": "loading_weights", "stage": "moving_to_cuda"},
-                    )
-                if poll_calls["n"] <= 4:
-                    # Simulate 2.4s of GPU inference (cumulative > 7.3s > 2x single timeout!)
-                    clock["now"] += 1.2
-                    return httpx.Response(
-                        200,
-                        json={"job_id": "deadbeef1234", "status": "running", "stage": "sampling_shape_hr"},
-                    )
-                return httpx.Response(200, json={"job_id": "deadbeef1234", "status": "completed"})
-            if request.method == "GET" and request.url.path == "/jobs/deadbeef1234/glb":
-                return httpx.Response(200, content=DUMMY_GLB_BYTES)
-            return httpx.Response(404)
-
-        with patch("pipeline.trellis2_client.time.monotonic", side_effect=fake_monotonic), patch(
-            "pipeline.trellis2_client.time.sleep", side_effect=fake_sleep
-        ):
-            with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
-                reconstructor = Trellis2RemoteReconstructor(
-                    Trellis2Settings(enhance_2d=False,
-                        pod_url="https://endpoint.api.runpod.ai",
-                        poll_interval=0.0,
-                        timeout_seconds=3.0,
-                    ),
-                    http_client=mock_client,
-                )
-                result = reconstructor.reconstruct(img_path, out_dir)
-
-        self.assertEqual(result.glb_path.read_bytes(), DUMMY_GLB_BYTES)
-        self.assertGreater(clock["now"] - 1000.0, 6.5)
-
-
-    def test_client_resets_stall_deadline_across_active_stage_transitions(self) -> None:
-        from unittest.mock import patch as mock_patch
-
-        img_path = self.root / "saturo_stage.png"
-        Image.new("RGB", (16, 16), (90, 90, 90)).save(img_path)
-        out_dir = self.root / "out_stage_progress"
-
-        clock = {"now": 5000.0}
-        stages = [
-            ("running", "sampling_shape_hr"),
-            ("running", "sampling_tex_hr"),
-            ("running", "decoding_geometry"),
-            ("running", "baking_textures"),
-            ("running", "exporting_glb"),
-            ("completed", "completed"),
-        ]
-        idx = {"i": 0}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.method == "POST" and request.url.path == "/jobs":
-                return httpx.Response(202, json={"job_id": "a438abe0bd6c", "status": "running", "stage": "preprocessing_image"})
-            if request.method == "GET" and request.url.path == "/jobs/a438abe0bd6c":
-                # Each stage takes 4.0s, while timeout_seconds is 5.0s -> total 24s (4.8x timeout_seconds!)
-                clock["now"] += 4.0
-                st, sg = stages[min(idx["i"], len(stages) - 1)]
-                idx["i"] += 1
-                return httpx.Response(200, json={"job_id": "a438abe0bd6c", "status": st, "stage": sg})
-            if request.method == "GET" and request.url.path == "/jobs/a438abe0bd6c/glb":
-                return httpx.Response(200, content=DUMMY_GLB_BYTES)
-            return httpx.Response(404)
-
-        self.assertEqual(Trellis2Settings(enhance_2d=False).timeout_seconds, 1200.0)
-        with httpx.Client(transport=httpx.MockTransport(handler), base_url="https://endpoint.api.runpod.ai") as mock_client:
-            with mock_patch("pipeline.trellis2_client.time.monotonic", side_effect=lambda: clock["now"]):
-                reconstructor = Trellis2RemoteReconstructor(
-                    Trellis2Settings(enhance_2d=False,
-                        pod_url="https://endpoint.api.runpod.ai",
-                        poll_interval=0.0,
-                        timeout_seconds=5.0,
-                    ),
-                    http_client=mock_client,
-                )
-                res = reconstructor.reconstruct(img_path, out_dir)
-        self.assertEqual(res.glb_path.read_bytes(), DUMMY_GLB_BYTES)
-        self.assertGreaterEqual(clock["now"] - 5000.0, 24.0)
 
 
 if __name__ == "__main__":

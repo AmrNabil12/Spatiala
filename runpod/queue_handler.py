@@ -1,15 +1,20 @@
 """Synchronous RunPod queue handler. No HTTP serving or artifact download in the GPU lifecycle."""
 import json
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import threading
 import time
 
 if __package__:
+    from .device_memory import DeviceMemory
+    from .gpu_policy import validate_cuda
     from .artifact_store import ArtifactStore, publish_json
     from .server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from pipeline.job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
 else:
+    from device_memory import DeviceMemory
+    from gpu_policy import validate_cuda
     from artifact_store import ArtifactStore, publish_json
     from server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
@@ -23,6 +28,12 @@ class QueueWorker:
 
     def __call__(self, event):
         body = event.get('input')
+        if isinstance(body,dict) and 'diagnostic' in body:
+            if __package__:
+                from .decoder_diagnostic_job import run
+            else:
+                from decoder_diagnostic_job import run
+            return run(self,event,body)
         if not isinstance(body, dict) or set(body) != {'schema_version', 'client_job_id', 'input_sha256', 'params'}:
             raise ValueError('Queue input requires schema_version, client_job_id, input_sha256 and params only')
         if type(body['schema_version']) is not int or body['schema_version'] != SCHEMA_VERSION:
@@ -38,7 +49,10 @@ class QueueWorker:
             store.headroom()
             with store.claim(job_id, fp, event.get('id')) as (attempt, directory):
                 job = store.job(job_id)
+                monitor = None
                 def progress(stage):
+                    if monitor is not None:
+                        monitor.mark(stage)
                     publish_json(job / 'status.json', {'schema_version': SCHEMA_VERSION,
                         'job_id': job_id, 'attempt_id': attempt, 'request_fingerprint': fp,
                         'status': 'IN_PROGRESS', 'stage': stage, 'time': time.time()})
@@ -46,25 +60,31 @@ class QueueWorker:
                 try:
                     qualified = {v.strip() for v in os.getenv('SPATIALA_QUALIFIED_PIPELINES', '').split(',') if v.strip()}
                     if params.pipeline_type not in qualified:
-                        raise ValueError('Pipeline is not qualified on the 48 GB queue; run bounded validation first')
+                        raise ValueError('Pipeline is not qualified on this GPU queue; run bounded validation first')
                     source = job / 'input.png'
                     if not source.resolve().is_relative_to(store.root) or source.stat().st_size > 32 * 1024**2:
                         raise ValueError('Invalid staged input path or image exceeds 32 MiB')
                     if sha256_file(source) != body['input_sha256']:
                         raise ValueError('Staged input checksum mismatch')
                     image = _decode_uploaded_image(source.read_bytes())
-                    progress('loading_weights')
-                    if self.engine is None:
-                        self.engine = Trellis2Engine()
-                    engine = self.engine
-                    if engine.status != 'ready':
-                        engine._load_worker()  # Synchronous: platform owns the whole execution.
-                    if engine.status != 'ready':
-                        raise RuntimeError('Model initialization failed: ' + str(engine.error))
-                    metadata = {}
-                    engine.generate_glb(image, params, directory / 'generation.tmp.glb',
-                                        on_stage=progress, profile_dir=directory,
-                                        on_metadata=metadata.update)
+                    if self.engine is None or isinstance(self.engine, Trellis2Engine):
+                        import torch
+                        policy = validate_cuda(torch, params.pipeline_type)
+                        monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda,
+                                               budget_bytes=policy['budget_bytes'])
+                    with monitor if monitor is not None else nullcontext():
+                        progress('loading_weights')
+                        if self.engine is None:
+                            self.engine = Trellis2Engine()
+                        engine = self.engine
+                        if engine.status != 'ready':
+                            engine._load_worker()  # Synchronous: platform owns the whole execution.
+                        if engine.status != 'ready':
+                            raise RuntimeError('Model initialization failed: ' + str(engine.error))
+                        metadata = {}
+                        engine.generate_glb(image, params, directory / 'generation.tmp.glb',
+                                            on_stage=progress, profile_dir=directory,
+                                            on_metadata=metadata.update)
                     artifact = store.publish_glb(job_id, attempt, directory / 'generation.tmp.glb')
                     profiles = sorted(directory.glob('profile-*'))
                     result = {'schema_version': SCHEMA_VERSION, 'status': 'completed',
@@ -75,6 +95,15 @@ class QueueWorker:
                         'artifact': artifact, 'profile_prefix':
                             profiles[-1].relative_to(store.root).as_posix() + '/' if profiles else None,
                         'seconds': time.monotonic() - started}
+                    if monitor is not None:
+                        report = monitor.report
+                        result['device_memory'] = {
+                            'key': (directory / 'device-memory.json').relative_to(store.root).as_posix(),
+                            'peak_device_used_bytes': report['peak_device_used_bytes'],
+                            'budget_bytes': report['budget_bytes'],
+                            'peak_stage': report['peak_stage'],
+                            'sample_count': report['sample_count'],
+                        }
                     # Commit point: all artifacts/profiles and engine cleanup finished first.
                     publish_json(job / 'manifest.json', result)
                     return result

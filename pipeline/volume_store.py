@@ -65,7 +65,7 @@ class VolumeStore:
                 response = self.client.get_object(Bucket=self.bucket, Key=artifact['key'])
                 digest, size = hashlib.sha256(), 0
                 with response['Body'] as body, partial.open('wb') as stream:
-                    for block in body.iter_chunks(chunk_size=1024 * 1024):
+                    for block in iter(lambda: body.read(1024 * 1024), b''):
                         size += len(block)
                         if size > artifact['bytes']:
                             raise ValueError('GLB exceeds manifest size')

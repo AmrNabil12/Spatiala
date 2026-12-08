@@ -4,7 +4,7 @@ The worker serves Microsoft's TRELLIS.2 generation pipeline. The Docker build co
 
 ## Configuration
 
-Use a 96 GB GPU for `1536_cascade` and a separate 24 GB endpoint for `512`, `1024` and `1024_cascade`. GPU capacity is checked on submission and processing. The image supports Blackwell with CUDA 12.8.
+Use a 48 GB queue for `1536_cascade` and a separate 24 GB queue for `512`, `1024` and `1024_cascade`. GPU capacity is checked on submission and processing. The image supports Blackwell with CUDA 12.8.
 
 Set these values through RunPod's environment/secret configuration:
 
@@ -17,9 +17,11 @@ Set these values through RunPod's environment/secret configuration:
 | `HF_HOME` | Weight cache; auto-detected under persistent storage |
 | `TRELLIS2_JOBS_DIR` | Results and queue metadata; auto-detected under persistent storage |
 | `SPATIALA_MEM_PROFILE` | Set to `1` for opt-in CUDA stage/memory diagnostics; off by default |
+| `SPATIALA_1536_SPARSE_SDPA` | Defaults to `1`: use math SDPA only inside the 1536 sparse-structure sampler; `0` restores the previous native backend |
+| `SPATIALA_MEMORY_ONLY` | Set to `1` on the qualified 48 GB endpoint to retain validated memory-only optimizations |
 | `SPATIALA_MEM_DIR` | Optional persistent parent directory for diagnostic profiles |
 
-Mount storage at `/runpod-volume` or `/workspace` to preserve weights and results across restarts. The RunPod gateway can have separate authentication from the worker. The client uses `TRELLIS2_POD_URL`/`TRELLIS2_API_KEY` for the 24 GB endpoint and `TRELLIS2_1536_POD_URL`/`TRELLIS2_1536_API_KEY` for the 96 GB endpoint.
+Mount the same persistent storage at `/runpod-volume` on both queues. The local client uses `SPATIALA_RUNPOD_ENDPOINT_ID` for standard and `SPATIALA_RUNPOD_1536_ENDPOINT_ID` for high-resolution, with `RUNPOD_API_KEY` or route-specific keys. See [two-queue deployment](two-queue-deployment.md) for the current queue/S3 contract. The HTTP routes described below are legacy test interfaces, not the deployed queue transport.
 
 ## API
 
@@ -58,11 +60,17 @@ Wait for publication before changing the RunPod image reference. A worker starte
 
 The retained runtime matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. CI verifies all 109 retained runtime files against that revision using `tests/upstream_runtime_hashes.json`.
 
-The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. All routes retain the upstream adaptive token budget. A 1536 cascade request may decode at 1536, 1408 or a lower upstream-selected grid; the actual decoded resolution is logged. The 1536 route still requires a 96 GB GPU and enables material recovery regardless of the decoded grid.
+The server invokes `pipeline.run()` with the requested pipeline type, seed and preprocessing setting. Upload decoding preserves image dimensions; resizing is handled by upstream preprocessing. All routes retain the upstream adaptive token budget. A 1536 cascade request may decode at 1536, 1408 or a lower upstream-selected grid; the actual decoded resolution is logged. The 1536 route requires a 48 GB GPU and enables material recovery regardless of the decoded grid.
 
 Geometry follows Microsoft's decoder cleanup, the example's `mesh.simplify(16_777_216)`, and upstream `o_voxel.postprocess.to_glb()` with the requested texture size, face target and remesh parameters. After texture projection and sampling, the exporter fills empty atlas pixels from a nearby covered texel. All PBR channels share the same donor. This keeps filtering at UV seams from blending in colors produced by Telea inpainting. The rasterization mask determines coverage, including for black or transparent samples. For requests using `1536_cascade`, including adaptive reductions, the worker also checks sparse interpolation weights at covered samples. A miss retries the displayed surface position, then searches for a decoded voxel center within four voxels. For residual misses the worker streams the decoded voxel centers in tiles and takes the closest donor to either surface position. The log records their count, the maximum extrapolation distance in voxel units and examples of selected donors.
 
 The 1536 material-support path uses the decoded field and explicit interpolation support. It does not classify samples by color or apply character-specific masks. The former separate surface BVHs, opacity reweighting, LayerNorm batching and local CuMesh geometry corrections remain removed. The CUDA 12.8/Blackwell-compatible toolchain, GPU routing/capacity checks, API authentication, queues, storage, atomic downloads and deployment revision checks remain serving infrastructure.
+
+## 1536 sparse-structure attention qualification
+
+Normal `1536_cascade` requests use SDPA Math exclusively during sparse-structure flow sampling. Dense and sparse attention elsewhere remain FlashAttention; the context restores the original dense backend and PyTorch flags on success or exception. Do not set global `ATTN_BACKEND` or `SPARSE_ATTN_BACKEND` to SDPA. Lower-resolution routes remain unchanged. Preserve `SPATIALA_MEMORY_ONLY=1`, `SPATIALA_RELEASE_UPSAMPLE_CACHE=0`, material recovery and adaptive resolution on the 48 GB endpoint.
+
+The accepted diagnostic at `dae69cc` (job `c0557b195cd24e52a699fb236b005f9f`, knight, seed 42, requested 1536, actual 1408) recovered the skull ROI from 594 raw / 870 final defective pixels to zero at all eight stages, with native downstream RNG, 45.59 GB sampled peak and user-approved GLB quality. This is a validated input, not a proof of universal pinhole elimination. The normal queue release requires a smoke test with the same input and additional representative images/seeds before broad rollout. The diagnostic remains explicitly opt-in and owns its separate backend switch.
 
 ## Memory diagnostics and recovery
 
@@ -105,7 +113,7 @@ A valid black sample with support is retained. The nearest fallback is an
 approximation that can cross a material boundary on thin or adjacent surfaces.
 
 The old GLB lacks interpolation weights, so its all-zero covered texels do not
-by themselves prove a sparse lookup miss. For controlled validation, replay the original knight on an isolated 96 GB worker
+by themselves prove a sparse lookup miss. For historical controlled validation, the original knight was replayed on an isolated 96 GB worker
 with seed 42 and the original texture, decimation and remesh settings. Do not use
 a verification script that requires exact 1536 or raises the token ceiling. Capture the
 `Material support:` counters, sampled and decoded resolutions, device.csv and

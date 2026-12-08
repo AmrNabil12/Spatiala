@@ -80,16 +80,23 @@ class ImagePreparationTests(unittest.TestCase):
         original = png_bytes(color="red")
         enhanced = png_bytes(size=(90, 60), color="blue")
         factory = provider_mock(enhanced)
-        posts = []
-
+        volume = MagicMock()
+        from pipeline.job_protocol import fingerprint
         def handler(request):
-            if request.method == "POST":
-                posts.append(request.content)
-                return httpx.Response(202, json={"job_id": "abc123def456", "status": "queued"})
-            if request.url.path.endswith("/glb"):
-                return httpx.Response(200, content=b"test GLB")
-            return httpx.Response(200, json={"status": "completed"})
+            import json
+            body = json.loads(request.content)["input"]
+            job = body["client_job_id"]
+            attempt = "b" * 32
+            volume.json.return_value = {
+                "schema_version": 1, "status": "completed", "job_id": job,
+                "attempt_id": attempt, "decoded_resolution": 1024,
+                "request_fingerprint": fingerprint(body["input_sha256"], body["params"]),
+                "artifact": {"key": f"queue-jobs/{job}/attempts/{attempt}/mesh.glb",
+                             "bytes": 12, "sha256": "a" * 64},
+            }
+            return httpx.Response(200, json={"id": "queue-test", "status": "COMPLETED"})
 
+        volume.download.side_effect = lambda artifact, dest: dest.write_bytes(b"test GLB")
         with (
             tempfile.TemporaryDirectory() as folder,
             patch("google.genai.Client", factory),
@@ -97,11 +104,10 @@ class ImagePreparationTests(unittest.TestCase):
         ):
             source = Path(folder) / "photo.png"
             source.write_bytes(original)
-            settings = Trellis2Settings(pod_url="https://worker.example", gemini_api_key="test-key")
-            result = Trellis2RemoteReconstructor(settings, http_client=http).reconstruct(source, Path(folder) / "out")
-            self.assertEqual(len(posts), 1)
-            self.assertIn(enhanced, posts[0])
-            self.assertNotIn(original, posts[0])
+            settings = Trellis2Settings(endpoint_id="testendpoint123", api_key="test-key", gemini_api_key="test-key")
+            result = Trellis2RemoteReconstructor(settings, http_client=http, volume_store=volume).reconstruct(source, Path(folder) / "out")
+            volume.upload.assert_called_once()
+            self.assertEqual(volume.upload.call_args.args[1].read_bytes(), enhanced)
             self.assertEqual((Path(folder) / "out/input.png").read_bytes(), original)
             self.assertEqual(result.input_path.name, "input_enhanced.png")
             self.assertEqual(result.glb_path.read_bytes(), b"test GLB")
@@ -114,8 +120,8 @@ class ImagePreparationTests(unittest.TestCase):
             source = Path(folder) / "photo.png"
             source.write_bytes(png_bytes())
             client = Trellis2RemoteReconstructor(
-                Trellis2Settings(pod_url="https://worker.example", gemini_api_key="test-key"), http_client=http
+                Trellis2Settings(endpoint_id="testendpoint123", api_key="test-key", gemini_api_key="test-key"), http_client=http
             )
             with self.assertRaisesRegex(RuntimeError, "provider unavailable"):
                 client.reconstruct(source, Path(folder) / "out")
-            http.post.assert_not_called()
+            http.request.assert_not_called()

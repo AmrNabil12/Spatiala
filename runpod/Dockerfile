@@ -92,9 +92,16 @@ RUN git clone --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/CuMesh
     pip install /tmp/CuMesh --no-build-isolation && \
     rm -rf /tmp/CuMesh
 
+# Preserve native arithmetic and release two completed workspace tensors before
+# valid_signal allocations. Pin the inspected dependency source; do not switch
+# to the alternate inference-only convolution path.
+COPY runpod/flex_gemm_workspace.py /tmp/flex_gemm_workspace.py
 RUN git clone --recursive https://github.com/JeffreyXiang/FlexGEMM.git /tmp/FlexGEMM && \
+    git -C /tmp/FlexGEMM checkout 6dd94a859c26ee8246888502eada3dd8ad85532e && \
+    git -C /tmp/FlexGEMM submodule update --init --recursive && \
+    python /tmp/flex_gemm_workspace.py /tmp/FlexGEMM/flex_gemm/kernels/cuda/spconv/migemm_neighmap_pp.cu && \
     pip install /tmp/FlexGEMM --no-build-isolation && \
-    rm -rf /tmp/FlexGEMM
+    rm -rf /tmp/FlexGEMM /tmp/flex_gemm_workspace.py
 
 # Compile o-voxel independently of TRELLIS Python and material-patch changes.
 # CuMesh/FlexGEMM and the other requirements are already installed above.
@@ -115,7 +122,7 @@ COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 WORKDIR /app
 RUN pip install --no-cache-dir runpod==1.12.0
 COPY --link pipeline/job_protocol.py /app/
-COPY --link runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py /app/
+COPY --link runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py runpod/device_memory.py /app/
 COPY --link runpod/mesh_workspace.py /app/
 RUN python /app/mesh_workspace.py /usr/local/lib/python3.10/dist-packages/o_voxel/convert/flexible_dual_grid.py
 # The FP32 input cast has reached its last use before the output cast in LayerNorm32.
@@ -127,11 +134,21 @@ COPY --link runpod/cumesh-cache.patch /app/
 RUN cd /opt/TRELLIS.2 && \
     echo "e2addfca672354284b23d1541a8f49228d5a727d49220fcb8512cca2cdd38ce9  trellis2/pipelines/trellis2_image_to_3d.py" | sha256sum -c - && \
     git apply /app/cumesh-cache.patch
+COPY --link runpod/memory_only.py /app/
+RUN python /app/memory_only.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_to_3d.py /opt/TRELLIS.2/trellis2/models/sc_vaes/sparse_unet_vae.py
 COPY --link runpod/material_support.py runpod/texture_padding.py runpod/texture-padding.patch /app/
 RUN cd /usr/local/lib/python3.10/dist-packages && \
     echo "ef51a1ba0f2748ffb4c265b47d382cee956f23c6a52d0f3587e6d8beccb7e54a  o_voxel/postprocess.py" | sha256sum -c - && \
+    cp o_voxel/postprocess.py o_voxel/postprocess_upstream.py && \
     git apply --unidiff-zero /app/texture-padding.patch
-COPY --link runpod/server.py runpod/memory_probe.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
+COPY --link runpod/geometry_depth.cpp runpod/geometry_depth.py runpod/dual_grid_roi.py /app/
+# Use a distinct library basename: Python prefers extension modules over .py.
+# Exercise the exact flat runtime import before any image can be published.
+RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/libgeometry_depth.so && \
+    python -c "import geometry_depth; assert geometry_depth.__file__.endswith('geometry_depth.py'); assert geometry_depth.smoke_test(); import dual_grid_roi; assert dual_grid_roi.smoke_test()"
+COPY --link runpod/decoder_evidence.py runpod/decoder_diagnostic_job.py /app/
+RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
+COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
 COPY --link --chmod=755 runpod/start.sh /app/start.sh
@@ -145,6 +162,5 @@ ENV SPATIALA_REVISION=${SPATIALA_REVISION} \
     HF_HUB_ENABLE_HF_TRANSFER=1 \
     TRELLIS2_MODEL_ID=microsoft/TRELLIS.2-4B \
     SPATIALA_WORKER_MODE=queue
-
 
 CMD ["/app/start.sh"]

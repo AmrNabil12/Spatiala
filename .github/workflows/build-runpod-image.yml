@@ -2,7 +2,7 @@ name: Build Spatiala RunPod image
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'fix/queue-migration-validation', 'test-image', 'release/1536-sdpa']
     paths:
       - 'trellis2/**'
       - 'o-voxel/**'
@@ -83,7 +83,9 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
+          # Reuse the cache published by this branch, including patched CUDA deps.
           cache-from: |
+            type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.image.outputs.cache_tag }}
             type=registry,ref=${{ steps.image.outputs.name }}:buildcache
             type=registry,ref=${{ steps.image.outputs.legacy_cache }}
           cache-to: type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.image.outputs.cache_tag }},mode=max

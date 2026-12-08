@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -24,8 +24,8 @@ def safe_name(text: str) -> str:
 class Trellis2Settings:
     """Tunable parameters for remote TRELLIS.2 generation on RunPod."""
 
-    endpoint_id: str = field(default_factory=lambda: os.getenv('SPATIALA_RUNPOD_ENDPOINT_ID', ''))
-    api_key: str | None = field(default_factory=lambda: os.getenv('RUNPOD_API_KEY'))
+    endpoint_id: str = ''  # explicit override only
+    api_key: str | None = None  # explicit override only
     s3_profile: str = field(default_factory=lambda: os.getenv('SPATIALA_S3_PROFILE', 'runpod'))
     s3_bucket: str = field(default_factory=lambda: os.getenv('SPATIALA_S3_BUCKET', 'gc15c7eo5n'))
     s3_region: str = field(default_factory=lambda: os.getenv('SPATIALA_S3_REGION', 'eu-ro-1'))
@@ -44,3 +44,19 @@ class Trellis2Settings:
     gemini_model: str = field(default_factory=lambda: os.environ.get("GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1"))
     poll_interval: float = 5.0
     timeout_seconds: float = 3600.0
+
+
+def resolve_queue(settings: Trellis2Settings, pipeline_type: str | None = None) -> Trellis2Settings:
+    """Resolve the route at submission (or from a receipt on resume), never by fallback."""
+    pipeline = pipeline_type or settings.pipeline_type
+    if pipeline not in ("512", "1024", "1024_cascade", "1536_cascade"):
+        raise ValueError(f"Unknown pipeline: {pipeline}")
+    high = pipeline == "1536_cascade"
+    endpoint_var = "SPATIALA_RUNPOD_1536_ENDPOINT_ID" if high else "SPATIALA_RUNPOD_ENDPOINT_ID"
+    key_var = "SPATIALA_RUNPOD_1536_API_KEY" if high else "SPATIALA_RUNPOD_API_KEY"
+    endpoint = settings.endpoint_id.strip() or os.getenv(endpoint_var, "").strip()
+    if settings.api_key is not None:
+        key = settings.api_key
+    else:
+        key = os.getenv(key_var) or os.getenv("RUNPOD_API_KEY")
+    return replace(settings, pipeline_type=pipeline, endpoint_id=endpoint, api_key=key)
