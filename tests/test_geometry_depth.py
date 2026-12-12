@@ -19,6 +19,10 @@ class DepthTraceTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if sys.platform == 'win32':
+            import _ctypes
+            _ctypes.FreeLibrary(cls.raster.lib._handle)
+            del cls.raster
         cls.tmp.cleanup()
 
     def test_depth_nearest_and_winding(self):

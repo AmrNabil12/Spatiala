@@ -283,14 +283,15 @@ class Trellis2Engine:
             self._torch.cuda.empty_cache()
         return recovered
 
-    def validate_pipeline_gpu(self, pipeline_type: str) -> None:
+    def validate_pipeline_gpu(self, pipeline_type: str, texture_size: int = 2048) -> None:
         if self.vram_gb is None:
             return
         if __package__:
             from .gpu_policy import validate_device
         else:
             from gpu_policy import validate_device
-        validate_device(self.gpu_name, int(self.vram_gb * 1024**3), pipeline_type=pipeline_type)
+        validate_device(self.gpu_name, int(self.vram_gb * 1024**3), pipeline_type=pipeline_type,
+                        texture_size=texture_size)
 
     def _run_once(
         self, image: Image.Image, params: GenerationParams, out_path: Path,
@@ -364,7 +365,7 @@ class Trellis2Engine:
         with self._gpu_lock:
             if self.status != "ready" or self._pipeline is None:
                 raise RuntimeError(f"Model is not ready (status={self.status}, error={self.error})")
-            self.validate_pipeline_gpu(params.pipeline_type)
+            self.validate_pipeline_gpu(params.pipeline_type, params.texture_size)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             session = nullcontext(None)
             if os.environ.get("SPATIALA_MEM_PROFILE") == "1":
@@ -797,7 +798,7 @@ def create_app(
     def check_job_gpu(params: GenerationParams) -> None:
         if isinstance(resolved_engine, Trellis2Engine):
             try:
-                resolved_engine.validate_pipeline_gpu(params.pipeline_type)
+                resolved_engine.validate_pipeline_gpu(params.pipeline_type, params.texture_size)
             except ValueError as exc:
                 raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)) from exc
 

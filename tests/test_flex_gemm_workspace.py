@@ -1,4 +1,5 @@
 import os
+import importlib.util
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -46,7 +47,8 @@ class FlexGemmWorkspaceTests(unittest.TestCase):
                 apply(path)
             self.assertEqual(path.read_text(), original)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "native CUDA qualification")
+    @unittest.skipUnless(torch.cuda.is_available() and importlib.util.find_spec('flex_gemm'),
+                         "native CUDA and FlexGEMM qualification")
     def test_native_five_outputs_exact(self):
         from flex_gemm import kernels
         # Same input, same installed native function, different storage lifetime.

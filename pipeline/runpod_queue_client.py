@@ -10,7 +10,7 @@ import uuid
 
 import httpx
 
-from .job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file, validate_manifest
+from .job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file, validate_manifest, requires_high_capacity
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +36,7 @@ class RunpodQueueClient:
     def _validate_config(self):
         s = self.settings
         if not re.fullmatch(r'[a-zA-Z0-9_-]{8,64}', s.endpoint_id) or not s.api_key:
-            endpoint_var = ('SPATIALA_RUNPOD_1536_ENDPOINT_ID' if s.pipeline_type == '1536_cascade'
+            endpoint_var = ('SPATIALA_RUNPOD_1536_ENDPOINT_ID' if requires_high_capacity(s.pipeline_type, s.texture_size)
                             else 'SPATIALA_RUNPOD_ENDPOINT_ID')
             raise ValueError(f'Configure {endpoint_var} and a queue API key (RUNPOD_API_KEY or route-specific key)')
 
@@ -58,7 +58,7 @@ class RunpodQueueClient:
         # The worker endpoint's execution timeout must also allow this value.
         # Keep standard jobs at their existing limit unless explicitly configured.
         key = ('SPATIALA_RUNPOD_1536_EXECUTION_TIMEOUT_SECONDS'
-               if self.settings.pipeline_type == '1536_cascade'
+               if requires_high_capacity(self.settings.pipeline_type, self.settings.texture_size)
                else 'SPATIALA_RUNPOD_EXECUTION_TIMEOUT_SECONDS')
         value = os.getenv(key, '1800')
         try:

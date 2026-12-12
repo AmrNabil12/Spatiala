@@ -43,10 +43,10 @@ class Trellis2RemoteReconstructor:
         self._volume = volume_store
         self._http = http_client
 
-    def _queue(self, pipeline_type=None):
+    def _queue(self, pipeline_type=None, texture_size=None):
         if self._volume is None:
             self._volume = VolumeStore(self.settings)
-        return RunpodQueueClient(resolve_queue(self.settings, pipeline_type), self._volume, self._http)
+        return RunpodQueueClient(resolve_queue(self.settings, pipeline_type, texture_size), self._volume, self._http)
 
     def health(self):
         """Control-plane queue health; never a GPU-worker HTTP request."""
@@ -55,9 +55,11 @@ class Trellis2RemoteReconstructor:
     def resume(self, receipt_path):
         receipt_path = Path(receipt_path).resolve()
         receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-        queue = self._queue(receipt['params']['pipeline_type'])
+        queue = self._queue(receipt['params']['pipeline_type'], receipt['params']['texture_size'])
         info = queue.download(receipt_path, receipt_path.parent / 'mesh.glb')
-        return Trellis2Result(name=info['name'], glb_path=receipt_path.parent / 'mesh.glb',
+        params = info['params']
+        name = safe_name(f"{info['name']}_{params['pipeline_type']}_{params['texture_size']}")
+        return Trellis2Result(name=name, glb_path=receipt_path.parent / 'mesh.glb',
                               input_path=Path(info['input_path']))
 
     def reconstruct(self, image_path, out_dir):

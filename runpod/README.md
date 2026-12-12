@@ -4,7 +4,7 @@ The worker serves Microsoft's TRELLIS.2 generation pipeline. The Docker build co
 
 ## Configuration
 
-Use a 48 GB queue for `1536_cascade` and a separate 24 GB queue for `512`, `1024` and `1024_cascade`. GPU capacity is checked on submission and processing. The image supports Blackwell with CUDA 12.8.
+Use a 48 GB queue for `1536_cascade` or any request with `texture_size=4096`. Use the separate 24 GB queue for `512`, `1024` and `1024_cascade` with smaller atlases. GPU capacity is checked on submission and processing. The image supports Blackwell with CUDA 12.8.
 
 Set these values through RunPod's environment/secret configuration:
 
@@ -21,7 +21,7 @@ Set these values through RunPod's environment/secret configuration:
 | `SPATIALA_MEMORY_ONLY` | Set to `1` on the qualified 48 GB endpoint to retain validated memory-only optimizations |
 | `SPATIALA_MEM_DIR` | Optional persistent parent directory for diagnostic profiles |
 
-Mount the same persistent storage at `/runpod-volume` on both queues. The local client uses `SPATIALA_RUNPOD_ENDPOINT_ID` for standard and `SPATIALA_RUNPOD_1536_ENDPOINT_ID` for high-resolution, with `RUNPOD_API_KEY` or route-specific keys. See [two-queue deployment](two-queue-deployment.md) for the current queue/S3 contract. The HTTP routes described below are legacy test interfaces, not the deployed queue transport.
+Mount the same persistent storage at `/runpod-volume` on both queues. The local client uses `SPATIALA_RUNPOD_ENDPOINT_ID` for standard and `SPATIALA_RUNPOD_1536_ENDPOINT_ID` for 1536 or 4096-texture requests, with `RUNPOD_API_KEY` or route-specific keys. See [two-queue deployment](two-queue-deployment.md) for the current queue/S3 contract. The HTTP routes described below are legacy test interfaces, not the deployed queue transport.
 
 ## API
 
@@ -48,7 +48,7 @@ To update future builds through an environment variable, set the endpoint's Cont
 
 ### Build speed
 
-The first Spatiala build had no registry cache and took about 43 minutes. The previous repository also needed about 32 minutes for its last cold rebuild, while its cached builds took roughly 1–2½ minutes. A roughly five-minute turnaround is the target for routine cached edits, rather than a limit for every build.
+The first Spatiala build had no registry cache and took about 43 minutes. The previous repository also needed about 32 minutes for its last cold rebuild, while its cached builds took roughly 1â€“2Â½ minutes. A roughly five-minute turnaround is the target for routine cached edits, rather than a limit for every build.
 
 The workflow imports Spatiala's `:buildcache` and the previous `trellis2-runpod:buildcache`, and exports all intermediate layers with `mode=max`. The latter is a fallback for matching layers; incompatible layers still rebuild. Builds sharing this image/cache are serialized and are not interrupted by newer commits while warming the cache.
 

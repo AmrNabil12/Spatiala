@@ -69,7 +69,7 @@ class QueueWorker:
                     image = _decode_uploaded_image(source.read_bytes())
                     if self.engine is None or isinstance(self.engine, Trellis2Engine):
                         import torch
-                        policy = validate_cuda(torch, params.pipeline_type)
+                        policy = validate_cuda(torch, params.pipeline_type, params.texture_size)
                         monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda,
                                                budget_bytes=policy['budget_bytes'])
                     with monitor if monitor is not None else nullcontext():

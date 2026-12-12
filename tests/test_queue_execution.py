@@ -96,11 +96,61 @@ class QueueExecutionTests(unittest.TestCase):
             self.assertEqual(client.execution_timeout_ms(), 3600000)
             standard = RunpodQueueClient(replace(self.settings, pipeline_type="1024_cascade"), self.volume)
             self.assertEqual(standard.execution_timeout_ms(), 1800000)
+            four_k = RunpodQueueClient(replace(self.settings, pipeline_type='1024_cascade', texture_size=4096), self.volume)
+            self.assertEqual(four_k.execution_timeout_ms(), 3600000)
         receipt_path = self.root / "invalid.json"
         with patch.dict(os.environ, {"SPATIALA_RUNPOD_1536_EXECUTION_TIMEOUT_SECONDS": "3601"}):
             with self.assertRaisesRegex(ValueError, "60 to 3600"):
                 client.submit(self.image, {}, receipt_path, "test", self.image)
         self.assertFalse(receipt_path.exists())
+
+    def test_4096_cli_routes_stages_named_model_and_opens_unity(self):
+        import generate
+        from types import SimpleNamespace
+        self.image = self.root / 'knight photo.png'
+        Image.new('RGB', (4, 4), 'red').save(self.image)
+        requested = []
+        def generate_mesh(image, params, path, **kwargs):
+            requested.append((params.pipeline_type, params.texture_size))
+            kwargs['on_metadata']({'decoded_resolution': 1024})
+            path.write_bytes(GLB)
+        self.engine.generate_glb.side_effect = generate_mesh
+        calls = []
+        def handler(request):
+            calls.append(str(request.url))
+            self.assertEqual(request.headers['Authorization'], 'Bearer high-key')
+            self.worker(json.loads(request.content))
+            return httpx.Response(200, json={'id': 'queue-id', 'status': 'COMPLETED'})
+        env = {'SPATIALA_QUALIFIED_PIPELINES': '1024_cascade',
+               'SPATIALA_RUNPOD_ENDPOINT_ID': 'standard123',
+               'SPATIALA_RUNPOD_1536_ENDPOINT_ID': 'highres123',
+               'SPATIALA_RUNPOD_1536_API_KEY': 'high-key'}
+        export = self.root / 'unity_export'
+        with patch.dict(os.environ, env, clear=True), httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            reconstructor = Trellis2RemoteReconstructor(
+                Trellis2Settings(pipeline_type='1024_cascade', texture_size=4096, enhance_2d=False),
+                http_client=http, volume_store=self.volume)
+            with patch('sys.argv', ['generate.py', str(self.image), '--pipeline-type', '1024_cascade',
+                       '--trellis-texture-size', '4096', '--no-enhance-2d', '--no-gestures',
+                       '--output-dir', str(self.root / 'output')]), \
+                 patch('pipeline.trellis2_client.Trellis2RemoteReconstructor', return_value=reconstructor), \
+                 patch.object(generate, 'UNITY_EXPORT_DIR', export), \
+                 patch('pipeline.unity._is_unity_project_open', return_value=False), \
+                 patch('pipeline.unity.find_unity_editor', return_value=Path('Unity.exe')), \
+                 patch('pipeline.unity.subprocess.Popen', return_value=SimpleNamespace(pid=123)) as launch:
+                self.assertEqual(generate.main(), 0)
+            target = export / 'knight_photo_1024_cascade_4096.glb'
+            self.assertEqual(target.read_bytes(), GLB)
+            self.assertEqual(Path(json.loads((export / '.open_request').read_text())['glb']), target)
+            launch.assert_called_once()
+            self.assertIn('SpatialViewer.Editor.SpatialViewerAutoPlay.OpenAndPlay', launch.call_args.args[0])
+            receipt = next((self.root / 'output').rglob('job-receipt.json'))
+            # Resume with unrelated CLI defaults still uses the original texture, route and filename.
+            resumed = Trellis2RemoteReconstructor(Trellis2Settings(enhance_2d=False),
+                                                 http_client=http, volume_store=self.volume).resume(receipt)
+            self.assertEqual(resumed.name, target.stem)
+        self.assertEqual(calls, ['https://api.runpod.ai/v2/highres123/run'])
+        self.assertEqual(requested, [('1024_cascade', 4096)])
 
     def test_ambiguous_submission_is_not_retried(self):
         calls = []

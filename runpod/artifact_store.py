@@ -113,7 +113,7 @@ class ArtifactStore:
     def publish_glb(self, job_id, attempt, temporary):
         size = validate_glb(temporary)
         digest = sha256_file(temporary)
-        with Path(temporary).open('rb') as stream:
+        with Path(temporary).open('r+b') as stream:
             os.fsync(stream.fileno())
         destination = self.job(job_id) / 'attempts' / identifier(attempt) / 'mesh.glb'
         os.replace(temporary, destination)

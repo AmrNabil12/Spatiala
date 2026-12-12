@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from dotenv import load_dotenv
+from .job_protocol import requires_high_capacity
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_DIR / ".env")
@@ -46,12 +47,14 @@ class Trellis2Settings:
     timeout_seconds: float = 3600.0
 
 
-def resolve_queue(settings: Trellis2Settings, pipeline_type: str | None = None) -> Trellis2Settings:
+def resolve_queue(settings: Trellis2Settings, pipeline_type: str | None = None,
+                  texture_size: int | None = None) -> Trellis2Settings:
     """Resolve the route at submission (or from a receipt on resume), never by fallback."""
     pipeline = pipeline_type or settings.pipeline_type
     if pipeline not in ("512", "1024", "1024_cascade", "1536_cascade"):
         raise ValueError(f"Unknown pipeline: {pipeline}")
-    high = pipeline == "1536_cascade"
+    texture = settings.texture_size if texture_size is None else texture_size
+    high = requires_high_capacity(pipeline, texture)
     endpoint_var = "SPATIALA_RUNPOD_1536_ENDPOINT_ID" if high else "SPATIALA_RUNPOD_ENDPOINT_ID"
     key_var = "SPATIALA_RUNPOD_1536_API_KEY" if high else "SPATIALA_RUNPOD_API_KEY"
     endpoint = settings.endpoint_id.strip() or os.getenv(endpoint_var, "").strip()
@@ -59,4 +62,4 @@ def resolve_queue(settings: Trellis2Settings, pipeline_type: str | None = None) 
         key = settings.api_key
     else:
         key = os.getenv(key_var) or os.getenv("RUNPOD_API_KEY")
-    return replace(settings, pipeline_type=pipeline, endpoint_id=endpoint, api_key=key)
+    return replace(settings, pipeline_type=pipeline, texture_size=texture, endpoint_id=endpoint, api_key=key)

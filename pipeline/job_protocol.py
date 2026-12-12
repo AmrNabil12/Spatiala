@@ -10,6 +10,13 @@ ID = re.compile(r'^[0-9a-f]{32}$')
 SHA = re.compile(r'^[0-9a-f]{64}$')
 
 
+def requires_high_capacity(pipeline_type, texture_size=2048):
+    """Select the 1536 queue for high-resolution geometry or a 4096 texture atlas."""
+    if pipeline_type not in ('512', '1024', '1024_cascade', '1536_cascade'):
+        raise ValueError(f'Unknown pipeline: {pipeline_type}')
+    return pipeline_type == '1536_cascade' or texture_size == 4096
+
+
 def identifier(value):
     if not isinstance(value, str) or not ID.fullmatch(value):
         raise ValueError('Expected a 32-character lowercase hex job/attempt ID')

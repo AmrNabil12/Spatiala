@@ -9,6 +9,16 @@ from runpod.server import GenerationParams, Trellis2Engine, create_app
 
 
 class WorkerGpuTierTests(unittest.TestCase):
+    def test_4096_requires_high_gpu_for_every_pipeline(self):
+        engine = Trellis2Engine()
+        for pipeline in ('512', '1024', '1024_cascade', '1536_cascade'):
+            with self.subTest(pipeline=pipeline):
+                engine.gpu_name, engine.vram_gb = 'NVIDIA L40', 47.5
+                engine.validate_pipeline_gpu(pipeline, 4096)
+                engine.gpu_name, engine.vram_gb = 'NVIDIA GeForce RTX 4090', 23.52
+                with self.assertRaisesRegex(ValueError, '48 GB GPU'):
+                    engine.validate_pipeline_gpu(pipeline, 4096)
+
     def test_nominal_gpu_capacity(self):
         engine = Trellis2Engine()
         for name, capacity in (("NVIDIA L40", 47.5), ("NVIDIA RTX 6000 Ada Generation", 47.5)):
