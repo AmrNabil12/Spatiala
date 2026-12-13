@@ -303,7 +303,15 @@ def cavity_job(engine, parent, config, identity):
     from trellis2.modules.sparse import config as sparse
     directory = Path(parent)/("profile-"+uuid.uuid4().hex)
     trace = CavityTrace(directory, config, identity)
-    probe = Observer(trace, engine._torch.cuda)
+    test2 = os.getenv('SPATIALA_CAVITY_TEST2') == '1'
+    if test2:
+        if __package__:
+            from .cavity_upstream import UpstreamObserver
+        else:
+            from cavity_upstream import UpstreamObserver
+        probe = UpstreamObserver(trace, engine._torch.cuda)
+    else:
+        probe = Observer(trace, engine._torch.cuda)
 
     def environment(row):
         keys = ("SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE", "SPATIALA_1536_SPARSE_SDPA",
@@ -326,4 +334,6 @@ def cavity_job(engine, parent, config, identity):
             yield probe
     finally:
         trace.save("events.jsonl", b"".join(encode(e)+b"\n" for e in probe.events), report=True)
-        trace.finish(EXPECTED)
+        if test2:
+            probe.finish_upstream()
+        trace.finish(EXPECTED + (['upstream_evidence'] if test2 else []))
