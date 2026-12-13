@@ -113,7 +113,8 @@ class ArtifactStore:
     def publish_glb(self, job_id, attempt, temporary):
         size = validate_glb(temporary)
         digest = sha256_file(temporary)
-        with Path(temporary).open('rb') as stream:
+        # Windows FlushFileBuffers requires a writable handle.
+        with Path(temporary).open('r+b' if os.name == 'nt' else 'rb') as stream:
             os.fsync(stream.fileno())
         destination = self.job(job_id) / 'attempts' / identifier(attempt) / 'mesh.glb'
         os.replace(temporary, destination)

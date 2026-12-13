@@ -34,6 +34,16 @@ class QueueWorker:
             else:
                 from decoder_diagnostic_job import run
             return run(self,event,body)
+        config = None
+        if isinstance(body, dict) and 'cavity' in body:
+            if os.getenv('SPATIALA_CAVITY_TRACE') != '1':
+                raise ValueError('Cavity diagnostics disabled')
+            if __package__:
+                from .cavity_depth import Config, BUDGET
+            else:
+                from cavity_depth import Config, BUDGET
+            body = body.copy()
+            config = Config.model_validate(body.pop('cavity'))
         if not isinstance(body, dict) or set(body) != {'schema_version', 'client_job_id', 'input_sha256', 'params'}:
             raise ValueError('Queue input requires schema_version, client_job_id, input_sha256 and params only')
         if type(body['schema_version']) is not int or body['schema_version'] != SCHEMA_VERSION:
@@ -41,12 +51,19 @@ class QueueWorker:
         job_id = identifier(body['client_job_id'])
         params = GenerationParams.model_validate(body['params'])
         fp = fingerprint(body['input_sha256'], params.model_dump())
+        if config and (params.pipeline_type != '1536_cascade' or not params.remesh or not params.preprocess_image):
+            raise ValueError('Stage trace requires the qualified preprocessed remeshed cascade')
         with self.lock:
             store = self.store or ArtifactStore(quota_bytes=int(os.environ['SPATIALA_VOLUME_QUOTA_BYTES']))
             existing = store.completion(job_id, fp)
             if existing is not None:
+                if existing.get('cavity_config_sha256') != (config.digest() if config else None):
+                    raise ValueError('Job already exists with a different diagnostic configuration')
                 return existing
-            store.headroom()
+            if config:
+                store.headroom(2 * 1024**3 + BUDGET + 256 * 1024**2)
+            else:
+                store.headroom()
             with store.claim(job_id, fp, event.get('id')) as (attempt, directory):
                 job = store.job(job_id)
                 monitor = None
@@ -70,6 +87,8 @@ class QueueWorker:
                     if self.engine is None or isinstance(self.engine, Trellis2Engine):
                         import torch
                         policy = validate_cuda(torch, params.pipeline_type)
+                        if config and '6000 ada' not in policy['name'].lower():
+                            raise ValueError('Test 1 requires RTX 6000 Ada')
                         monitor = DeviceMemory(directory / 'device-memory.json', torch.cuda,
                                                budget_bytes=policy['budget_bytes'])
                     with monitor if monitor is not None else nullcontext():
@@ -82,9 +101,15 @@ class QueueWorker:
                         if engine.status != 'ready':
                             raise RuntimeError('Model initialization failed: ' + str(engine.error))
                         metadata = {}
+                        options = {}
+                        if config:
+                            identity = dict(job_id=job_id, attempt_id=attempt, request_fingerprint=fp,
+                                            input_sha256=body['input_sha256'], params=params.model_dump(),
+                                            revision=os.getenv('SPATIALA_REVISION', 'unknown'))
+                            options['cavity'] = dict(config=config, identity=identity)
                         engine.generate_glb(image, params, directory / 'generation.tmp.glb',
                                             on_stage=progress, profile_dir=directory,
-                                            on_metadata=metadata.update)
+                                            on_metadata=metadata.update, **options)
                     artifact = store.publish_glb(job_id, attempt, directory / 'generation.tmp.glb')
                     profiles = sorted(directory.glob('profile-*'))
                     result = {'schema_version': SCHEMA_VERSION, 'status': 'completed',
@@ -95,6 +120,13 @@ class QueueWorker:
                         'artifact': artifact, 'profile_prefix':
                             profiles[-1].relative_to(store.root).as_posix() + '/' if profiles else None,
                         'seconds': time.monotonic() - started}
+                    if config:
+                        profile = profiles[-1]
+                        report = json.loads((profile / 'report.json').read_text())
+                        result.update(cavity_config_sha256=config.digest(),
+                                      cavity_index_sha256=sha256_file(profile / 'index.json'),
+                                      cavity_complete=report['complete'])
+                        store.headroom()
                     if monitor is not None:
                         report = monitor.report
                         result['device_memory'] = {

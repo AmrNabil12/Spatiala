@@ -32,18 +32,19 @@ STAGES = {
     "after_uv_unwrap": "07_uv_unwrap",
     "9.to_glb": "08_final_glb",
 }
-def projection(space):
-    pos = np.asarray(CAMERA["position"])
-    target = np.asarray(CAMERA["focal"])
+def projection(space, camera=None):
+    camera = CAMERA if camera is None else camera
+    pos = np.asarray(camera["position"], dtype=float)
+    target = np.asarray(camera["focal"], dtype=float)
     forward = target - pos
     forward /= np.linalg.norm(forward)
-    right = np.cross(forward, CAMERA["up"])
+    right = np.cross(forward, camera["up"])
     right /= np.linalg.norm(right)
     up = np.cross(right, forward)
-    factor = CAMERA["full_size"] / (2 * CAMERA["parallel_scale"])
-    x0, y0, _, _ = CAMERA["crop"]
+    factor = camera["full_size"] / (2 * camera["parallel_scale"])
+    x0, y0, _, _ = camera["crop"]
     basis = np.stack([right * factor, -up * factor, forward])
-    offset = np.array([CAMERA["full_size"]/2-x0, CAMERA["full_size"]/2-y0, 0.])
+    offset = np.array([camera["full_size"]/2-x0, camera["full_size"]/2-y0, 0.])
     offset[:2] -= basis[:2] @ target
     offset[2] = -forward @ pos
     if space == "upstream":
@@ -71,6 +72,47 @@ class DepthRaster:
             np.ctypeslib.ndpointer(np.float32, flags="C_CONTIGUOUS"),
             ctypes.c_int, ctypes.c_int]
         self.raster.restype = ctypes.c_int
+
+    def layers(self, vertices, faces, views, max_local=120000):
+        """Stream each face batch once across all calibrated views on CPU."""
+        if (len(vertices.shape) != 2 or vertices.shape[1] != 3 or
+                len(faces.shape) != 2 or faces.shape[1] != 3 or
+                len(vertices)*12 > MAX_HOST_VERTEX_BYTES):
+            raise ValueError("Invalid or oversized mesh")
+        fn = self.lib.raster_layers
+        i64 = ctypes.c_int64
+        fn.argtypes = self.raster.argtypes + [
+            ctypes.c_double, ctypes.c_double, self.raster.argtypes[5],
+            self.raster.argtypes[2], i64, self.raster.argtypes[2], i64, ctypes.POINTER(i64)]
+        fn.restype = ctypes.c_int
+        verts = np.empty((len(vertices), 3), np.float32)
+        for start in range(0, len(vertices), FACE_BATCH):
+            verts[start:start+FACE_BATCH] = host(vertices[start:start+FACE_BATCH], np.float32)
+        maps = []
+        for matrix, w, h, near, far in views:
+            if (matrix.shape != (3, 4) or not np.isfinite(matrix).all() or
+                    not (0 < w <= 2048 and 0 < h <= 2048 and 0 <= near < far)):
+                raise ValueError("Invalid view")
+            maps.append((np.full((h, w), np.inf, np.float32),
+                         np.full((h, w), np.inf, np.float32),
+                         np.full((h, w), -1, np.int64), []))
+        local = np.empty(FACE_BATCH, np.int64)
+        totals = [0] * len(maps)
+        for start in range(0, len(faces), FACE_BATCH):
+            face = host(faces[start:start+FACE_BATCH], np.int64)
+            for index, ((matrix, w, h, near, far), (first, second, hit, chunks)) in enumerate(zip(views, maps)):
+                count = i64()
+                status = fn(verts, len(verts), face, len(face), matrix, first, w, h, near, far,
+                            second, hit, start, local, len(local), ctypes.byref(count))
+                if status:
+                    raise ValueError("Rasterizer rejected mesh: " + str(status))
+                totals[index] += count.value
+                if count.value and totals[index] <= max_local:
+                    chunks.append(verts[face[local[:count.value]]])
+        for (first, second, hit, chunks), total in zip(maps, totals):
+            triangles = None if total > max_local else (
+                np.concatenate(chunks) if chunks else np.empty((0, 3, 3), np.float32))
+            yield first, second, hit, triangles, total
 
     def depth(self, vertices, faces, matrix, width=WIDTH, height=HEIGHT):
         if len(vertices.shape) != 2 or vertices.shape[1] != 3 or len(faces.shape) != 2 or faces.shape[1] != 3:

@@ -64,6 +64,60 @@ class QueueExecutionTests(unittest.TestCase):
         self.engine.generate_glb.side_effect = generate
         self.worker = QueueWorker(store=self.store, engine=self.engine)
 
+    def test_cavity_submission_resume_and_evidence(self):
+        from pipeline.runpod_queue_client import RunpodQueueClient
+        from runpod.cavity_depth import Config, CavityTrace
+        from tools import cavity_test1 as cli
+        config = Config.model_validate_json((cli.ROOT/"runpod/motherboard.json").read_bytes())
+        params = dict(pipeline_type="1536_cascade", seed=42, decimation_target=2000000, remesh=True,
+                      remesh_band=1.0, remesh_project=0.0, preprocess_image=True, texture_size=2048,
+                      extension_webp=False)
+        local = self.root/"diagnostic"
+        local.mkdir()
+        receipt_path = local/"job-receipt.json"
+        sha = sha256_file(self.image)
+        requests = []
+
+        def generate(image, params, path, *, on_stage, profile_dir, on_metadata, cavity):
+            on_metadata({"decoded_resolution": 1536})
+            trace = CavityTrace(profile_dir/("profile-"+"b"*32), raster=Mock(), **cavity)
+            trace.save("events.jsonl", b"{}\n")
+            trace.finish(["raw_dual_grid"])  # No fabricated success for a missing stage.
+            path.write_bytes(GLB)
+            (profile_dir/"device-memory.json").write_text(json.dumps(
+                dict(peak_device_used_bytes=12345, observed_within_budget=True)))
+
+        def handler(request):
+            requests.append(request.method)
+            body = json.loads(request.content)
+            self.assertEqual(body["input"]["cavity"], config.model_dump())
+            result = self.worker(body)
+            self.assertFalse(result["cavity_complete"])
+            self.assertEqual(result["cavity_config_sha256"], config.digest())
+            self.assertEqual(result, self.worker(body))
+            body["input"]["cavity"]["thresholds"][0] /= 2
+            with self.assertRaisesRegex(ValueError, "different diagnostic"):
+                self.worker(body)
+            return httpx.Response(200, json={"id": "fixture", "status": "COMPLETED"})
+
+        self.engine.generate_glb.side_effect = generate
+        with patch.dict(os.environ, {"SPATIALA_CAVITY_TRACE": "1", "SPATIALA_QUALIFIED_PIPELINES": "1536_cascade",
+                                     "SPATIALA_REVISION": "a"*40}), patch.object(cli, "INPUT", sha), \
+                patch.object(cli, "OUT", local), httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            client = RunpodQueueClient(self.settings, self.volume, http)
+            receipt = client.submit(self.image, params, receipt_path, "test", self.image, cavity=config)
+            manifest = client.wait(receipt)
+            job = self.store.job(receipt["client_job_id"])
+            self.assertEqual((job/"input.png").read_bytes(), self.image.read_bytes())
+            manifest["device_memory"] = dict(peak_device_used_bytes=12345, key=(
+                f"queue-jobs/{receipt['client_job_id']}/attempts/{manifest['attempt_id']}/device-memory.json"))
+            cli.retrieve(client, receipt, manifest, "a"*40, {})
+            self.assertTrue((local/(manifest["attempt_id"]+".zip")).is_file())
+            with self.assertRaisesRegex(ValueError, "configuration mismatch"):
+                client.completion(dict(receipt, cavity_config_sha256="f"*64))
+            self.assertEqual(requests, ["POST"])
+            self.engine.generate_glb.assert_called_once()
+
     def test_generation_publishes_manifest_and_resume_never_contacts_worker(self):
         requests = []
         events = []

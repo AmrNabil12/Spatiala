@@ -352,7 +352,7 @@ class Trellis2Engine:
         self, image: Image.Image, params: GenerationParams, out_path: Path,
         on_stage: Callable[[str], None] | None = None,
         profile_dir: Path | None = None, on_metadata=None,
-        *, use_sparse_sdpa: bool = True,
+        *, use_sparse_sdpa: bool = True, cavity=None,
     ) -> Path:
         stage = "initializing"
         def update(name):
@@ -367,7 +367,13 @@ class Trellis2Engine:
             self.validate_pipeline_gpu(params.pipeline_type)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             session = nullcontext(None)
-            if os.environ.get("SPATIALA_MEM_PROFILE") == "1":
+            if cavity is not None:
+                if __package__:
+                    from .cavity_probe import cavity_job
+                else:
+                    from cavity_probe import cavity_job
+                session = cavity_job(self, profile_dir, **cavity)
+            elif os.environ.get("SPATIALA_MEM_PROFILE") == "1":
                 if __package__:
                     from .memory_probe import profile_job
                 else:  # Docker runs uvicorn server:app in /app

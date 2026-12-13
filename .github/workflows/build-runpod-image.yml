@@ -2,7 +2,7 @@ name: Build Spatiala RunPod image
 
 on:
   push:
-    branches: [main, 'fix/queue-migration-validation', 'test-image', 'release/1536-sdpa']
+    branches: [main, 'fix/queue-migration-validation', 'test-image', 'release/1536-sdpa', 'diagnose/cavity-preservation']
     paths:
       - 'trellis2/**'
       - 'o-voxel/**'
@@ -91,6 +91,7 @@ jobs:
           cache-to: type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.image.outputs.cache_tag }},mode=max
           build-args: |
             MAX_JOBS=2
+            CAVITY_DIAGNOSTIC=${{ github.ref == 'refs/heads/diagnose/cavity-preservation' && '1' || '0' }}
             SPATIALA_REVISION=${{ github.sha }}
       - name: RunPod deployment values
         env:

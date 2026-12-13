@@ -88,7 +88,15 @@ RUN git clone -b renderutils https://github.com/JeffreyXiang/nvdiffrec.git /tmp/
     LIBRARY_PATH="/usr/local/cuda/lib64/stubs:${LIBRARY_PATH:-}" pip install /tmp/nvdiffrec --no-build-isolation && \
     rm -rf /tmp/nvdiffrec
 
+ARG CAVITY_DIAGNOSTIC=0
+COPY runpod/cavity_host.inc /tmp/cavity_host.inc
 RUN git clone --recursive https://github.com/JeffreyXiang/CuMesh.git /tmp/CuMesh && \
+    if [ "$CAVITY_DIAGNOSTIC" = 1 ]; then \
+        git -C /tmp/CuMesh checkout 12289e1062f0603f2f0d0771b02e1395d247f26f && \
+        git -C /tmp/CuMesh submodule update --init --recursive && \
+        sed -i '/\.def("read",/r /tmp/cavity_host.inc' /tmp/CuMesh/src/ext.cpp && \
+        grep -q spatiala_host_rows /tmp/CuMesh/src/ext.cpp; \
+    fi && \
     pip install /tmp/CuMesh --no-build-isolation && \
     rm -rf /tmp/CuMesh
 
@@ -146,6 +154,8 @@ COPY --link runpod/geometry_depth.cpp runpod/geometry_depth.py runpod/dual_grid_
 # Exercise the exact flat runtime import before any image can be published.
 RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/libgeometry_depth.so && \
     python -c "import geometry_depth; assert geometry_depth.__file__.endswith('geometry_depth.py'); assert geometry_depth.smoke_test(); import dual_grid_roi; assert dual_grid_roi.smoke_test()"
+COPY --link runpod/cavity_probe.py runpod/cavity_depth.py runpod/motherboard.json /app/
+RUN python -c "from cavity_depth import Config; Config.model_validate_json(open('motherboard.json').read())"
 COPY --link runpod/decoder_evidence.py runpod/decoder_diagnostic_job.py /app/
 RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/

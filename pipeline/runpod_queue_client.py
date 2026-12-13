@@ -69,7 +69,7 @@ class RunpodQueueClient:
             raise ValueError(f'{key} must be an integer from 60 to 3600 seconds')
         return seconds * 1000
 
-    def submit(self, image, params, receipt_path, name, input_path):
+    def submit(self, image, params, receipt_path, name, input_path, *, cavity=None):
         self._validate_config()
         execution_timeout = self.execution_timeout_ms()
         job_id = uuid.uuid4().hex
@@ -80,6 +80,8 @@ class RunpodQueueClient:
                    'name': name, 'input_path': str(input_path), 'state': 'STAGED',
                    'endpoint_id': self.settings.endpoint_id,
                    'execution_timeout_ms': execution_timeout}
+        if cavity is not None:
+            receipt['cavity_config_sha256'] = cavity.digest()
         # Persist identity before staging/submission so Ctrl-C never loses it.
         save_receipt(receipt_path, receipt)
         self.volume.upload(f'queue-jobs/{job_id}/input.png', image)
@@ -88,7 +90,8 @@ class RunpodQueueClient:
         try:
             result = self._api('POST', 'run', json={'input': {
                 'schema_version': SCHEMA_VERSION, 'client_job_id': job_id,
-                'input_sha256': sha, 'params': params},
+                'input_sha256': sha, 'params': params,
+                **({'cavity': cavity.model_dump()} if cavity is not None else {})},
                 'policy': {'executionTimeout': execution_timeout, 'ttl': 86400000}})
             queue_id = result['id']
             if not re.fullmatch(r'[a-zA-Z0-9_-]{1,128}', queue_id):
@@ -108,6 +111,8 @@ class RunpodQueueClient:
         if fp != receipt['request_fingerprint']:
             raise ValueError('Receipt fingerprint mismatch')
         result = self.volume.json(f'queue-jobs/{job_id}/manifest.json')
+        if result is not None and result.get('cavity_config_sha256') != receipt.get('cavity_config_sha256'):
+            raise ValueError('Diagnostic configuration mismatch')
         return None if result is None else validate_manifest(result, job_id, fp)
 
     def wait(self, receipt):
