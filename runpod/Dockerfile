@@ -154,7 +154,7 @@ COPY --link runpod/geometry_depth.cpp runpod/geometry_depth.py runpod/dual_grid_
 # Exercise the exact flat runtime import before any image can be published.
 RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/libgeometry_depth.so && \
     python -c "import geometry_depth; assert geometry_depth.__file__.endswith('geometry_depth.py'); assert geometry_depth.smoke_test(); import dual_grid_roi; assert dual_grid_roi.smoke_test()"
-COPY --link runpod/cavity_probe.py runpod/cavity_depth.py runpod/cavity_upstream.py runpod/cavity_test3.py runpod/cavity_test7.py runpod/cavity_test7b.py runpod/cavity_test8.py runpod/cavity_test9.py runpod/edge_audit.py runpod/cavity_test10.py runpod/dc_ambiguity.py runpod/cavity_test11.py runpod/dc_components.py runpod/cavity_test13.py runpod/dc_neighborhoods.py runpod/motherboard.json /app/
+COPY --link runpod/cavity_probe.py runpod/cavity_depth.py runpod/cavity_upstream.py runpod/cavity_test3.py runpod/cavity_test7.py runpod/cavity_test7b.py runpod/cavity_test8.py runpod/cavity_test9.py runpod/edge_audit.py runpod/cavity_test10.py runpod/dc_ambiguity.py runpod/cavity_test11.py runpod/dc_components.py runpod/cavity_test13.py runpod/dc_neighborhoods.py runpod/cavity_test17b.py runpod/motherboard.json /app/
 RUN python -c "from cavity_depth import Config; Config.model_validate_json(open('motherboard.json').read())"
 COPY --link runpod/decoder_evidence.py runpod/decoder_diagnostic_job.py /app/
 RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
