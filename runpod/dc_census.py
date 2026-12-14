@@ -151,7 +151,7 @@ def bitcount16(a):
     return table[a&255]+table[a>>8]
 
 
-def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH,headroom=None):
+def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH,headroom=None,return_ambiguous_keys=False):
     """Census all native emitted quads, not all potential stars of the sparse grid."""
     n=len(cells);q=int(quad_count)
     require(cells.shape==(n,3) and cells.dtype==np.int32 and values.shape==(n,8)
@@ -188,6 +188,10 @@ def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH,headroom=None
     require(sum(int(k)*v for k,v in ambiguous_hist.items())==amb_sides,"Ambiguous side count mismatch")
     # One physical face cannot be both regular and ambiguous because its four
     # native values are checked on both cells in every record.
+    ambiguous_keys=None
+    if return_ambiguous_keys:
+        require(ambiguous_hist in ({}, {'2':sum(ambiguous_hist.values())}), 'Ambiguous arc incidences must be paired')
+        ambiguous_keys=(arcs[split::2]&~flag).copy()
     del arcs
     cross_count=used_count=components=missing_used_component_edges=unreferenced=zero_cells=singular_cells=0
     component_hist={}
@@ -211,7 +215,7 @@ def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH,headroom=None
     require(used_count==4*q or star_hist!={"1":q},"Unique stars disagree with used crossing slots")
     storage=projected_storage(n,q,components,regular+ambiguous,touched,ambiguous,amb_sides)
     paired=all(k=="2" for k in (*regular_hist,*ambiguous_hist))
-    return dict(native_vertices=n,native_quads=q,unique_star_histogram=star_hist,
+    result=dict(native_vertices=n,native_quads=q,unique_star_histogram=star_hist,
         regular_arc_incidence=regular_hist,ambiguous_arc_incidence=ambiguous_hist,
         regular_arcs=regular,ambiguous_arcs=ambiguous,ambiguous_side_occurrences=amb_sides,
         quads_touching_ambiguous_faces=touched,all_cell_crossings=cross_count,emitted_cell_crossings=used_count,
@@ -221,6 +225,7 @@ def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH,headroom=None
         full_fan_combinatorial_preconditions=bool(star_hist=={"1":q} and paired
             and missing_used_component_edges==0 and unreferenced==0 and zero_cells==0 and singular_cells==0),
         storage=storage)
+    return (result,ambiguous_keys) if return_ambiguous_keys else result
 
 
 def native_inventory(state,lookup,resolution=1536,batch=BATCH):
