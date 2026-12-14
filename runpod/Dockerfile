@@ -161,6 +161,7 @@ RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 COPY --link runpod/cavity_test55.py /app/
 COPY --link runpod/cavity_test58.py /app/
+COPY --link runpod/cavity_test61.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
 COPY --link --chmod=755 runpod/start.sh /app/start.sh
