@@ -5,12 +5,10 @@ if __package__:
     from .dc_ambiguity import require,host
     from .dc_components import CORNERS,EDGE_CORNERS,cell_components,native_cell_values
     from .dc_neighborhoods import xyz_key
-    from .edge_audit import host_headroom
 else:
     from dc_ambiguity import require,host
     from dc_components import CORNERS,EDGE_CORNERS,cell_components,native_cell_values
     from dc_neighborhoods import xyz_key
-    from edge_audit import host_headroom
 
 BATCH=65536
 MAX_CELLS=32_000_000
@@ -123,10 +121,10 @@ def quad_records(cells,values,labels,quad):
     return star,arc,edge,lab,ambiguous.reshape(-1,4)
 
 
-def group_histogram_inplace(keys,batch=262144):
+def group_histogram_inplace(keys,batch=262144,already_sorted=False):
     """Bounded scan of globally sorted keys, preserving groups across chunk boundaries."""
     require(keys.ndim==1 and keys.dtype==np.uint64 and batch>0,"Invalid key array")
-    keys.sort()
+    if not already_sorted:keys.sort()
     hist={}
     last=None
     carry=0
@@ -153,13 +151,14 @@ def bitcount16(a):
     return table[a&255]+table[a>>8]
 
 
-def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH):
+def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH,headroom=None):
     """Census all native emitted quads, not all potential stars of the sparse grid."""
     n=len(cells);q=int(quad_count)
     require(cells.shape==(n,3) and cells.dtype==np.int32 and values.shape==(n,8)
             and values.dtype==np.float32 and labels.shape==(n,12) and labels.dtype==np.int8
             and 0<n<=MAX_CELLS and 0<q<=MAX_QUADS and batch>0,"Invalid census arrays")
-    require(host_headroom()>=40*q+8*n+512*1024**2,"Insufficient host RAM for census record arrays")
+    if headroom is not None:
+        require(headroom()>=40*q+8*n+512*1024**2,"Insufficient host RAM for census record arrays")
     stars=np.empty(q,np.uint64)
     arcs=np.empty(q*4,np.uint64)
     used_edges=np.zeros(n,np.uint16)
@@ -184,8 +183,8 @@ def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH):
     # Sort once; high bit separates ambiguous and regular groups.
     arcs.sort()
     split=int(np.searchsorted(arcs,flag))
-    regular_hist=group_histogram_inplace(arcs[:split])
-    ambiguous_hist=group_histogram_inplace(arcs[split:])
+    regular_hist=group_histogram_inplace(arcs[:split],already_sorted=True)
+    ambiguous_hist=group_histogram_inplace(arcs[split:],already_sorted=True)
     require(sum(int(k)*v for k,v in ambiguous_hist.items())==amb_sides,"Ambiguous side count mismatch")
     # One physical face cannot be both regular and ambiguous because its four
     # native values are checked on both cells in every record.
@@ -227,6 +226,10 @@ def inventory(cells,values,labels,quad_count,get_quads,batch=BATCH):
 def native_inventory(state,lookup,resolution=1536,batch=BATCH):
     """Read one bounded native output-cell chunk at a time; no full GPU copy."""
     import torch
+    if __package__:
+        from .cavity_test9 import host_headroom
+    else:
+        from cavity_test9 import host_headroom
     coords,unique=state["coords"],state["unique_verts"]
     quads=state["quad_indices"]
     n=len(unique);q=len(quads)
@@ -245,7 +248,7 @@ def native_inventory(state,lookup,resolution=1536,batch=BATCH):
     def get_quads(start,stop):
         return host(quads[start:stop]).astype(np.int32,copy=False)
     t=time.monotonic()
-    result=inventory(cells,values,labels,q,get_quads,batch)
+    result=inventory(cells,values,labels,q,get_quads,batch,headroom=host_headroom)
     result.update(active_native_cells=len(coords),native_grid_vertices=len(state["grid_verts"]),
                   host_allocation_guard_bytes=budget,field_capture_seconds=field_s,
                   census_seconds=time.monotonic()-t)
