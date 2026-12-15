@@ -17,10 +17,12 @@ from runpod import cavity_test87 as t
 class Test87(unittest.TestCase):
     def test_request(self):
         b=dict(schema_version=1,diagnostic=t.MODE,client_job_id='a'*32,input_sha256=next(iter(t.INPUTS)))
-        self.assertEqual(len(t.INPUTS),7)
+        self.assertEqual(len(t.INPUTS),9)
         for sha in t.INPUTS:
             t.validate_request(dict(b,input_sha256=sha),1)
         self.assertIn('fb4001b3ca27329f46f52dacc75da60b55492bc0c9650578a72e5932edadab7f',t.INPUTS)
+        self.assertIn('8eea5c6ef852228d6b58e9a9e61e18a73a5b3a92c24e6eeaa5436bfc0373926c',t.INPUTS)
+        self.assertIn('042b8d80ef1da14a2396f2793c4a29cdc2b822e38b0f676169283731db5466d6',t.INPUTS)
         for extra in ({'input_sha256':'0'*64},{'truth':'recess'},{'schema_version':True},{'diagnostic':'other'}):
             with self.assertRaises(ValueError):t.validate_request(dict(b,**extra),1)
 

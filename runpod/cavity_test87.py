@@ -27,6 +27,8 @@ INPUTS=frozenset((
     '2474404bd84409ffb90839690e860d04149367fb4f7b39728eefda0463ed9b6d',  # slot_closed
     'dc85e5ab04d910283b1968c6344c1fe039c48dffd080c216fae87a73e7e10fb6',  # slot_recess
     'fb4001b3ca27329f46f52dacc75da60b55492bc0c9650578a72e5932edadab7f',  # slot_through: intentional opening negative control
+    '8eea5c6ef852228d6b58e9a9e61e18a73a5b3a92c24e6eeaa5436bfc0373926c',  # holdout_box52_a: Test 170 independent input
+    '042b8d80ef1da14a2396f2793c4a29cdc2b822e38b0f676169283731db5466d6',  # holdout_box52_b: Test 170 independent input
 ))
 BUDGET=prior.BUDGET
 SPEC=dict(seed=42,pipeline='1536_cascade',resolution=1536,preprocess_image=True,
