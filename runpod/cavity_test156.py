@@ -117,12 +117,20 @@ def run(worker,event,body):
         with store.claim(job,fp,event.get('id')) as (attempt,directory):
             started=time.monotonic();trace=None
             common=dict(job_id=job,attempt_id=attempt,input_sha256=BUNDLE_SHA,request_fingerprint=fp,diagnostic=MODE,revision=revision,spec=SPEC)
+            stage='gpu_policy'
             try:
                 import torch
-                policy=t3.validate_cuda(torch,'1536_cascade');require('6000 ada' in policy['name'].lower() and policy['budget_bytes']==48000000000,'RTX 6000 Ada 48 GB required')
+                policy=t3.validate_cuda(torch,'1536_cascade')
+                require('6000 ada' in policy['name'].lower() and policy['tier']==48 and
+                        policy['budget_bytes']==min(48000000000,policy['total_bytes']-512*1024**2) and
+                        0<policy['budget_bytes']<=48000000000,'RTX 6000 Ada 48 GB tier and safe memory budget required')
+                print('Test 156 GPU policy:',policy,flush=True)
+                stage='memory_monitor'
                 monitor=t3.DeviceMemory(directory/'device-memory.json',torch.cuda,budget_bytes=policy['budget_bytes'])
                 with monitor:
+                    stage='encoder_experiment'
                     trace=prior.old.Evidence(directory/'cavity-test156');trace.remaining=OUTPUT_BUDGET+1024**2;evidence=encoder_experiment(bundle,trace,monitor)
+                stage='finalize_evidence'
                 require(monitor.report['observed_within_budget'],'Observed GPU memory exceeds budget')
                 common.update(complete=True,outcome=evidence['state'])
                 index_sha=trace.finish(dict(common,state=evidence['state'],encoder_report=evidence));store.headroom()
@@ -130,5 +138,5 @@ def run(worker,event,body):
                 t3.publish_json(dest,result);return result
             except Exception as error:
                 # Record exception class only: never serialize auth/cache exception bodies.
-                t3.publish_json(root/'status.json',dict(status='FAILED',job_id=job,attempt_id=attempt,request_fingerprint=fp,error=type(error).__name__))
-                raise RuntimeError('Test 156 failed: '+type(error).__name__) from None
+                t3.publish_json(root/'status.json',dict(status='FAILED',job_id=job,attempt_id=attempt,request_fingerprint=fp,stage=stage,error=type(error).__name__))
+                raise RuntimeError('Test 156 failed at '+stage+': '+type(error).__name__) from None

@@ -83,7 +83,7 @@ class Test156(unittest.TestCase):
                 with np.load(root/h['reference'],allow_pickle=False) as a:
                     self.assertEqual(a['cond'].shape,t.encoder.SHAPE);self.assertEqual(a['cond'].dtype,np.float32);self.assertTrue(np.isfinite(a['cond']).all());self.assertEqual(np.count_nonzero(a['neg_cond']),0)
             self.assertFalse((root/'run156.py').exists())
-    def mock_worker(self,passed):
+    def mock_worker(self,passed,total_bytes=50867404800):
         path=os.environ.get('SPATIALA_TEST156_BUNDLE')
         if not path:self.skipTest('Set SPATIALA_TEST156_BUNDLE to exercise real staging data')
         job='a'*32;attempt='b'*32;revision='c'*40;fp='d'*64
@@ -99,12 +99,15 @@ class Test156(unittest.TestCase):
                 @contextlib.contextmanager
                 def claim(self,*args):
                     p=jobroot/'attempts'/attempt;p.mkdir(parents=True);yield attempt,p
+            budget=min(48000000000,total_bytes-512*1024**2)
             class Monitor:
-                def __init__(self,path,*args,**kwargs):self.path=path;self.report={'observed_within_budget':True}
+                def __init__(self,path,*args,**kwargs):
+                    if kwargs['budget_bytes']!=budget:raise AssertionError('Incorrect monitor budget')
+                    self.path=path;self.report={'observed_within_budget':True,'budget_bytes':budget}
                 def mark(self,stage):pass
                 def __enter__(self):return self
                 def __exit__(self,*args):self.path.write_text(json.dumps(self.report))
-            dep=types.SimpleNamespace(SCHEMA_VERSION=1,identifier=lambda s:s,fingerprint=lambda *a:fp,read=lambda p:json.loads(p.read_text()),publish_json=lambda p,m:p.write_text(json.dumps(m)),validate_cuda=lambda *a:dict(name='RTX 6000 Ada Generation',budget_bytes=48000000000),DeviceMemory=Monitor)
+            dep=types.SimpleNamespace(SCHEMA_VERSION=1,identifier=lambda s:s,fingerprint=lambda *a:fp,read=lambda p:json.loads(p.read_text()),publish_json=lambda p,m:p.write_text(json.dumps(m)),validate_cuda=lambda *a:dict(name='RTX 6000 Ada Generation',tier=48,total_bytes=total_bytes,budget_bytes=budget),DeviceMemory=Monitor)
             fake_torch=types.SimpleNamespace(__version__=t.SPEC['torch'],cuda=types.SimpleNamespace(empty_cache=lambda:None))
             worker=types.SimpleNamespace(store=Store(),engine=None,lock=threading.Lock())
             body=dict(schema_version=1,diagnostic=t.MODE,client_job_id=job,input_sha256=t.BUNDLE_SHA)
@@ -122,6 +125,7 @@ class Test156(unittest.TestCase):
             for name,row in idx.items():self.assertEqual(t.encoder.sha(profile/name),row['sha256'])
             self.assertIsNone(worker.engine)
     def test_mock_worker_success(self):self.mock_worker(True)
+    def test_mock_worker_reduced_budget(self):self.mock_worker(True,47667740672)
     def test_mock_worker_replay_abstention(self):self.mock_worker(False)
 
     def test_zero_baseline_not_improvement(self):
