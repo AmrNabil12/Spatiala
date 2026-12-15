@@ -18,8 +18,15 @@ else:
 
 MODE='cavity-independent-baseline-test87'
 FLAGS=dict(prior.FLAGS,SPATIALA_CAVITY_TEST73='0',SPATIALA_CAVITY_TEST87='1')
-INPUTS=frozenset(('ba358b9de2720342063200e0407a7e0826884a1f340471ea067fab43eb3bb1c5',
-                  'ff919705acc179318e5b5d8d2b5a5f7fa367749b2b9219d5ecc490e1a73233e5'))
+# Independent benchmark extension: exact pinned input bytes only.
+INPUTS=frozenset((
+    'ba358b9de2720342063200e0407a7e0826884a1f340471ea067fab43eb3bb1c5',  # box_closed
+    'ff919705acc179318e5b5d8d2b5a5f7fa367749b2b9219d5ecc490e1a73233e5',  # box_recess
+    'c71aa1c7bb309207f556e88a74fbd66e4d20537d7e4907d41c8ff1b496d5e832',  # round_closed
+    'b3008fefc5c0ebe6841447dd33a3a0b79e237f2c164c4a0591f2abae3f490c3c',  # round_recess
+    '2474404bd84409ffb90839690e860d04149367fb4f7b39728eefda0463ed9b6d',  # slot_closed
+    'dc85e5ab04d910283b1968c6344c1fe039c48dffd080c216fae87a73e7e10fb6',  # slot_recess
+))
 BUDGET=prior.BUDGET
 SPEC=dict(seed=42,pipeline='1536_cascade',resolution=1536,preprocess_image=True,
           max_high_tokens=65536,raw_only=True,decode_replay=True,space='upstream',

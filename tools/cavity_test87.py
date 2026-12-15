@@ -17,8 +17,14 @@ from runpod import cavity_test87 as t
 from runpod.cavity_test73 import file_sha,check_index,download_checked,package_parts
 
 OUT=t1.ROOT/'output/cavity-test87'
-CASES={'box_recess':'ff919705acc179318e5b5d8d2b5a5f7fa367749b2b9219d5ecc490e1a73233e5',
-       'box_closed':'ba358b9de2720342063200e0407a7e0826884a1f340471ea067fab43eb3bb1c5'}
+CASES={
+    'box_closed':'ba358b9de2720342063200e0407a7e0826884a1f340471ea067fab43eb3bb1c5',
+    'box_recess':'ff919705acc179318e5b5d8d2b5a5f7fa367749b2b9219d5ecc490e1a73233e5',
+    'round_closed':'c71aa1c7bb309207f556e88a74fbd66e4d20537d7e4907d41c8ff1b496d5e832',
+    'round_recess':'b3008fefc5c0ebe6841447dd33a3a0b79e237f2c164c4a0591f2abae3f490c3c',
+    'slot_closed':'2474404bd84409ffb90839690e860d04149367fb4f7b39728eefda0463ed9b6d',
+    'slot_recess':'dc85e5ab04d910283b1968c6344c1fe039c48dffd080c216fae87a73e7e10fb6',
+}
 require=t.require
 
 
@@ -51,8 +57,10 @@ def preflight(source,sha,case):
     client=old.connection(endpoint)
     require(client.execution_timeout_ms()==1800000,'Expected 1800-second execution timeout')
     used=sum(int(obj['Size']) for page in client.volume.client.get_paginator('list_objects_v2').paginate(Bucket=client.volume.bucket) for obj in page.get('Contents',[]))
-    # Reserve both cases on first submission. Existing jobs and original evidence retained.
-    count=2 if case=='box_recess' and not (OUT/'box_closed'/'job-receipt.json').exists() else 1
+    # Reserve both members of the selected family; never remove earlier evidence.
+    family,truth=case.rsplit('_',1)
+    paired=OUT/(family+'_closed')/'job-receipt.json'
+    count=2 if truth=='recess' and not paired.exists() else 1
     require(24000000000-used>=2*1024**3+count*t.BUDGET,'Insufficient volume quota; preserve earlier evidence and report usage')
     require(shutil.disk_usage(OUT).free>=2*count*t.BUDGET+1024**3,'Insufficient local disk')
     print('Test 87 preflight passed; volume object usage:',used,'bytes; no GPU submission',flush=True)
