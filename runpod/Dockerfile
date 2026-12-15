@@ -169,6 +169,8 @@ COPY --link runpod/cavity_test87.py /app/
 COPY --link runpod/cavity_test102.py /app/
 COPY --link runpod/cavity_test107.py /app/
 COPY --link runpod/cavity_test114.py /app/
+COPY --link runpod/cavity_test144.py /app/
+COPY --link runpod/encoder144.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
 COPY --link --chmod=755 runpod/start.sh /app/start.sh
