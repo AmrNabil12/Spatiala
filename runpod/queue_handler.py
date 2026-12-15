@@ -28,6 +28,12 @@ class QueueWorker:
 
     def __call__(self, event):
         body = event.get('input')
+        if isinstance(body,dict) and body.get('diagnostic') == 'cavity-encoder-only-test166':
+            if __package__:
+                from .cavity_test166 import run
+            else:
+                from cavity_test166 import run
+            return run(self,event,body)
         if isinstance(body,dict) and body.get('diagnostic') == 'cavity-local-latent-test161':
             if __package__:
                 from .cavity_test161 import run
