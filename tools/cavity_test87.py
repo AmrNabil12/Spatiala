@@ -24,6 +24,7 @@ CASES={
     'round_recess':'b3008fefc5c0ebe6841447dd33a3a0b79e237f2c164c4a0591f2abae3f490c3c',
     'slot_closed':'2474404bd84409ffb90839690e860d04149367fb4f7b39728eefda0463ed9b6d',
     'slot_recess':'dc85e5ab04d910283b1968c6344c1fe039c48dffd080c216fae87a73e7e10fb6',
+    'slot_through':'fb4001b3ca27329f46f52dacc75da60b55492bc0c9650578a72e5932edadab7f',
 }
 require=t.require
 
