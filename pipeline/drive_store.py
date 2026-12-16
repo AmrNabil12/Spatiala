@@ -1,6 +1,7 @@
 """Authenticated Drive delivery. Credentials stay outside job bodies, receipts and logs."""
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,9 @@ DRIVE_TRANSPORT = "runpod_queue_drive"
 DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
 CHUNK_SIZE = 8 * 1024**2
+DOWNLOAD_CHUNK_SIZE = 1024**2
+DOWNLOAD_SOCKET_TIMEOUT = 30
+LOG = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{10,150}")
 FIELDS = "id,name,size,sha256Checksum,md5Checksum,parents,trashed"
 
@@ -44,7 +48,7 @@ def credential_info():
     # Never accept a token URI supplied by arbitrary credential data.
     return {k: info[k] for k in ("client_id", "client_secret", "refresh_token", "scopes")}
 
-def open_service():
+def open_service(timeout=None):
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
     info = credential_info()
@@ -52,6 +56,11 @@ def open_service():
                               token_uri="https://oauth2.googleapis.com/token",
                               client_id=info["client_id"], client_secret=info["client_secret"],
                               scopes=info["scopes"])
+    if timeout is not None:
+        import httplib2
+        from google_auth_httplib2 import AuthorizedHttp
+        http = AuthorizedHttp(credentials, http=httplib2.Http(timeout=timeout))
+        return build("drive", "v3", http=http, cache_discovery=False)
     return build("drive", "v3", credentials=credentials, cache_discovery=False)
 
 def check_folder(service, folder):
@@ -117,22 +126,39 @@ class DriveStore:
         fid = valid_id(row["id"])
         path = Path(directory) / info["name"]
         if path.is_file() and path.stat().st_size == info["bytes"] and sha256_file(path) == info["sha256"]:
+            LOG.info("Drive already verified: %s (%d bytes)", path.name, info["bytes"])
             return path
+        LOG.info("Drive checking metadata: %s (%0.2f MiB)", path.name, info["bytes"] / 1024**2)
         meta = self.service.files().get(fileId=fid, fields=FIELDS, supportsAllDrives=True).execute(num_retries=3)
         verify_remote(meta, self.folder, row["remote_name"], info["bytes"], info["sha256"], row["md5"])
         partial = path.with_name("." + path.name + ".drive-partial")
         try:
             with partial.open("wb") as f:
                 req = self.service.files().get_media(fileId=fid, supportsAllDrives=True)
-                downloader = MediaIoBaseDownload(f, req, chunksize=CHUNK_SIZE)
+                downloader = MediaIoBaseDownload(f, req, chunksize=DOWNLOAD_CHUNK_SIZE)
                 done = False
+                started = time.monotonic()
+                total = info["bytes"]
+                LOG.info("Drive downloading %s: 0.00 / %.2f MiB (0.0%%); waiting for first chunk", path.name, total / 1024**2)
                 while not done:
-                    _, done = downloader.next_chunk(num_retries=3)
+                    previous = f.tell()
+                    _, done = downloader.next_chunk(num_retries=2)
+                    received = f.tell()
+                    if received > total or (received <= previous and not done):
+                        raise ValueError("Drive download returned invalid byte progress")
+                    elapsed = max(time.monotonic() - started, .001)
+                    speed = received / elapsed
+                    eta = max(0, total - received) / speed if speed else 0
+                    LOG.info("Drive downloading %s: %.2f / %.2f MiB (%.1f%%) | %.2f MiB/s | ETA %.0fs",
+                             path.name, received / 1024**2, total / 1024**2,
+                             100 * received / total if total else 100, speed / 1024**2, eta)
                 f.flush()
                 os.fsync(f.fileno())
+            LOG.info("Drive verifying SHA-256: %s", path.name)
             if partial.stat().st_size != info["bytes"] or sha256_file(partial) != info["sha256"]:
                 raise ValueError("Downloaded Drive artifact failed SHA-256 verification")
             os.replace(partial, path)
+            LOG.info("Drive verified: %s (%d bytes)", path.name, info["bytes"])
         finally:
             partial.unlink(missing_ok=True)
         return path

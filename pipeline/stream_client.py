@@ -132,7 +132,7 @@ class StreamClient(RunpodQueueClient):
                 time.sleep(max(.1, min(self.settings.poll_interval, 2)))
         result = final["result"]
         if self.transport == DRIVE_TRANSPORT and result.get("delivery") == "google_drive":
-            from .drive_store import DriveStore, folder_id, validate_delivery
+            from .drive_store import DriveStore, folder_id, validate_delivery, open_service, DOWNLOAD_SOCKET_TIMEOUT
             if folder_id() != receipt.get("drive_folder_id"):
                 raise ValueError("Drive folder differs from receipt")
             if final["files"]:
@@ -165,9 +165,11 @@ class StreamClient(RunpodQueueClient):
             LOG.info("Drive upload finished: %.2f seconds; downloading locally after job completion",
                      result["drive_total_upload_seconds"])
             started = time.monotonic()
-            store = DriveStore()
             try:
-                for row in rows:
+                LOG.info("Drive opening authenticated download connection (socket timeout %ds)", DOWNLOAD_SOCKET_TIMEOUT)
+                store = DriveStore(service=open_service(timeout=DOWNLOAD_SOCKET_TIMEOUT))
+                for index, row in enumerate(rows, 1):
+                    LOG.info("Drive file %d/%d: %s", index, len(rows), row["file"]["name"])
                     store.download(row, directory)
             except Exception as exc:
                 # Preserve receipt and final manifest without leaking session URLs.

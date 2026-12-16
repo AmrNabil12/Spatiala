@@ -4,12 +4,13 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
+import sys
+from types import SimpleNamespace, ModuleType
 import unittest
 import uuid
 from unittest.mock import patch, Mock
 
-from pipeline.drive_store import verify_remote, validate_delivery, publish_drive
+from pipeline.drive_store import verify_remote, validate_delivery, publish_drive, DriveStore, DOWNLOAD_CHUNK_SIZE, DOWNLOAD_SOCKET_TIMEOUT
 from pipeline.stream_protocol import DRIVE_TRANSPORT, file_info
 from pipeline.stream_client import StreamClient
 from pipeline.runpod_queue_client import save_receipt
@@ -26,6 +27,40 @@ class DriveTests(unittest.TestCase):
                     {**meta, "size": "4"}):
             with self.assertRaises(ValueError):
                 verify_remote(bad, FOLDER, "x", 3, "a"*64)
+
+    def test_download_progress_and_integrity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            p = source / "transport-test.bin"
+            p.write_bytes(b"abcdef")
+            info = file_info(p)
+            service = Mock()
+            service.files().get().execute.return_value = {
+                "id": FID, "name": "remote", "parents": [FOLDER],
+                "size": "6", "sha256Checksum": info["sha256"]}
+            row = {"file": info, "id": FID, "remote_name": "remote", "md5": "a"*32}
+            class Download:
+                def __init__(self, f, req, chunksize):
+                    self.f = f
+                    assert chunksize == DOWNLOAD_CHUNK_SIZE
+                def next_chunk(self, num_retries):
+                    assert num_retries == 2
+                    self.f.write(b"abc" if self.f.tell() == 0 else b"def")
+                    return None, self.f.tell() == 6
+            package = ModuleType("googleapiclient")
+            package.__path__ = []
+            media = ModuleType("googleapiclient.http")
+            media.MediaIoBaseDownload = Download
+            with patch.dict(sys.modules, {"googleapiclient": package, "googleapiclient.http": media}):
+                with self.assertLogs("pipeline.drive_store", level="INFO") as logs:
+                    result = DriveStore(service=service, folder=FOLDER).download(row, root)
+                self.assertEqual(result.read_bytes(), b"abcdef")
+                self.assertTrue(any("50.0%" in line for line in logs.output))
+                self.assertTrue(any("100.0%" in line for line in logs.output))
+                self.assertTrue(any("Drive verified" in line for line in logs.output))
+                self.assertFalse((root / ".transport-test.bin.drive-partial").exists())
 
     def test_probe_upload_manifest_last(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -84,9 +119,10 @@ class DriveTests(unittest.TestCase):
                 def download(row, directory):
                     order.append("download")
                     (directory / row["file"]["name"]).write_bytes(captured["bytes"])
-                with patch.object(c, "_api", side_effect=api), patch("pipeline.drive_store.DriveStore") as store:
+                with patch.object(c, "_api", side_effect=api), patch("pipeline.drive_store.open_service") as service, patch("pipeline.drive_store.DriveStore") as store:
                     store.return_value.download.side_effect = download
                     result = c.download(receipt, root / "transport-test.bin")
+                    service.assert_called_once_with(timeout=DOWNLOAD_SOCKET_TIMEOUT)
                 self.assertEqual(order, ["stream/testqueue", "status/testqueue", "download"])
                 self.assertEqual(result["state"], "LOCAL_VERIFIED")
                 self.assertEqual((root / "transport-test.bin").read_bytes(), captured["bytes"])
