@@ -121,8 +121,6 @@ COPY --link LICENSE THIRD_PARTY_NOTICES.md /opt/TRELLIS.2/
 
 WORKDIR /app
 RUN pip install --no-cache-dir runpod==1.12.0
-COPY --link pipeline/job_protocol.py /app/
-COPY --link runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py runpod/device_memory.py /app/
 COPY --link runpod/mesh_workspace.py /app/
 RUN python /app/mesh_workspace.py /usr/local/lib/python3.10/dist-packages/o_voxel/convert/flexible_dual_grid.py
 # The FP32 input cast has reached its last use before the output cast in LayerNorm32.
@@ -148,6 +146,11 @@ RUN g++ -O3 -std=c++17 -shared -fPIC /app/geometry_depth.cpp -o /app/libgeometry
     python -c "import geometry_depth; assert geometry_depth.__file__.endswith('geometry_depth.py'); assert geometry_depth.smoke_test(); import dual_grid_roi; assert dual_grid_roi.smoke_test()"
 COPY --link runpod/decoder_evidence.py runpod/decoder_diagnostic_job.py /app/
 RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
+# Frequently edited queue/protocol code is not required by the build-time patch
+# and smoke tests above. Keep these independent linked layers after the last RUN
+# so app-only changes need not unpack CUDA dependencies on a cold CI runner.
+COPY --link pipeline/job_protocol.py /app/
+COPY --link runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py runpod/device_memory.py /app/
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.
