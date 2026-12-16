@@ -173,7 +173,8 @@ class StreamClient(RunpodQueueClient):
                     store.download(row, directory)
             except Exception as exc:
                 # Preserve receipt and final manifest without leaking session URLs.
-                raise RuntimeError("Drive download failed (" + type(exc).__name__ +
+                from .drive_store import safe_error_details
+                raise RuntimeError("Drive download failed (" + safe_error_details(exc) +
                                    "); resume the receipt, do not regenerate") from None
             LOG.info("Drive local download and verification: %.2f seconds", time.monotonic() - started)
         else:

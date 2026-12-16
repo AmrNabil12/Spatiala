@@ -137,6 +137,87 @@ def open_download_session(auth):
     session.auth = auth
     return session
 
+def safe_error_details(exc):
+    """Report exception types and numeric OS/status codes, never URLs or credentials."""
+    parts, seen, pending = [], set(), [exc]
+    while pending and len(seen) < 12:
+        error = pending.pop(0)
+        if not isinstance(error, BaseException) or id(error) in seen:
+            continue
+        seen.add(id(error))
+        fields = [type(error).__name__]
+        for key in ("errno", "winerror"):
+            value = getattr(error, key, None)
+            if type(value) is int:
+                fields.append(f"{key}={value}")
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None)
+        if type(status) is int:
+            fields.append(f"HTTP={status}")
+        parts.append(" ".join(fields))
+        pending.extend((error.__cause__, error.__context__))
+        pending.extend(x for x in error.args if isinstance(x, BaseException))
+        pending.append(getattr(error, "reason", None))
+    return " -> ".join(parts)
+
+
+def requests_download_metadata(fid):
+    url = "https://www.googleapis.com/drive/v3/files/" + valid_id(fid)
+    with open_download_session(DownloadAuth()) as session:
+        for attempt in range(3):
+            try:
+                with session.get(url, params={"fields": FIELDS, "supportsAllDrives": "true"},
+                                 timeout=(15, DOWNLOAD_SOCKET_TIMEOUT)) as response:
+                    if response.status_code in (403, 429):
+                        raise RuntimeError(f"Drive metadata HTTP {response.status_code}")
+                    if 500 <= response.status_code <= 599:
+                        raise OSError("Transient Drive metadata HTTP status")
+                    if response.status_code != 200:
+                        raise RuntimeError(f"Drive metadata HTTP {response.status_code}")
+                    return response.json()
+            except OSError as error:
+                LOG.warning("Drive requests metadata attempt %d/3: %s", attempt + 1, safe_error_details(error))
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+    raise AssertionError("Unreachable metadata retry")
+
+
+def requests_download_small(fid, partial, total):
+    url = "https://www.googleapis.com/drive/v3/files/" + valid_id(fid)
+    with open_download_session(DownloadAuth()) as session:
+        for attempt in range(3):
+            try:
+                with session.get(url, params={"alt": "media", "supportsAllDrives": "true"},
+                                 headers={"Accept-Encoding": "identity"}, stream=True,
+                                 timeout=(15, DOWNLOAD_SOCKET_TIMEOUT)) as response:
+                    if response.status_code in (403, 429):
+                        raise RuntimeError(f"Drive media HTTP {response.status_code}")
+                    if 500 <= response.status_code <= 599:
+                        raise OSError("Transient Drive media HTTP status")
+                    if response.status_code != 200:
+                        raise RuntimeError(f"Drive media HTTP {response.status_code}")
+                    if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                        raise ValueError("Drive media unexpectedly encoded")
+                    received = 0
+                    with Path(partial).open("wb") as f:
+                        for block in response.iter_content(chunk_size=256 * 1024):
+                            received += len(block)
+                            if received > total:
+                                raise ValueError("Drive media exceeded expected length")
+                            f.write(block)
+                        if received != total:
+                            raise OSError("Drive media response ended early")
+                        f.flush()
+                        os.fsync(f.fileno())
+                    return
+            except OSError as error:
+                LOG.warning("Drive requests media attempt %d/3: %s", attempt + 1, safe_error_details(error))
+                if attempt == 2:
+                    raise
+                time.sleep(2 ** attempt)
+
+
 def download_spans(total, workers):
     if total <= 0 or not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
         raise ValueError("Invalid range download parameters")
@@ -288,12 +369,29 @@ class DriveStore:
             LOG.info("Drive already verified: %s (%d bytes)", path.name, info["bytes"])
             return path
         LOG.info("Drive checking metadata: %s (%0.2f MiB)", path.name, info["bytes"] / 1024**2)
-        meta = self.service.files().get(fileId=fid, fields=FIELDS, supportsAllDrives=True).execute(num_retries=3)
-        verify_remote(meta, self.folder, row["remote_name"], info["bytes"], info["sha256"], row["md5"])
+        requests_only = os.getenv("SPATIALA_DRIVE_DOWNLOAD_HTTP", "auto")
+        if requests_only not in ("auto", "requests", "httplib2"):
+            raise ValueError("SPATIALA_DRIVE_DOWNLOAD_HTTP must be auto, requests or httplib2")
+        use_requests = requests_only == "requests"
+        if not use_requests:
+            try:
+                meta = self.service.files().get(fileId=fid, fields=FIELDS, supportsAllDrives=True).execute(num_retries=3)
+            except OSError as error:
+                LOG.warning("Drive httplib2 metadata failure: %s", safe_error_details(error))
+                if requests_only == "httplib2":
+                    raise
+                use_requests = True
+        if use_requests:
+            LOG.info("Drive verifying remote metadata via requests")
+            meta = requests_download_metadata(fid)
+        if verify_remote(meta, self.folder, row["remote_name"], info["bytes"], info["sha256"], row["md5"]) != fid:
+            raise ValueError("Drive metadata returned a different file ID")
         partial = path.with_name("." + path.name + ".drive-partial")
         try:
             if info["bytes"] >= PARALLEL_MIN_BYTES:
                 download_ranges(fid, partial, info["bytes"], download_workers())
+            elif use_requests:
+                requests_download_small(fid, partial, info["bytes"])
             else:
                 with partial.open("wb") as f:
                     req = self.service.files().get_media(fileId=fid, supportsAllDrives=True)

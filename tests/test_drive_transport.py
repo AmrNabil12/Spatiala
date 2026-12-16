@@ -62,6 +62,33 @@ class DriveTests(unittest.TestCase):
                 self.assertTrue(any("Drive verified" in line for line in logs.output))
                 self.assertFalse((root / ".transport-test.bin.drive-partial").exists())
 
+    def test_metadata_oserror_fallback_and_checksum(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source"
+            source.mkdir()
+            p = source / "transport-test.bin"
+            p.write_bytes(b"abcdef")
+            info = file_info(p)
+            service = Mock()
+            service.files().get().execute.side_effect = OSError(10054, "private URL")
+            row = {"file": info, "id": FID, "remote_name": "remote", "md5": "a"*32}
+            meta = {"id": FID, "name": "remote", "parents": [FOLDER],
+                    "size": "6", "sha256Checksum": info["sha256"]}
+            def small(fid, partial, total):
+                self.assertEqual(fid, FID)
+                self.assertEqual(total, 6)
+                partial.write_bytes(b"abcdef")
+            with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_HTTP": "auto"}), \
+                    patch("pipeline.drive_store.requests_download_metadata", return_value=meta) as metadata, \
+                    patch("pipeline.drive_store.requests_download_small", side_effect=small):
+                with self.assertLogs("pipeline.drive_store", level="INFO") as logs:
+                    result = DriveStore(service=service, folder=FOLDER).download(row, root)
+                self.assertEqual(result.read_bytes(), b"abcdef")
+                metadata.assert_called_once_with(FID)
+                self.assertIn("errno=10054", "\n".join(logs.output))
+                self.assertNotIn("private URL", "\n".join(logs.output))
+
     def test_download_worker_limit_and_default(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(download_workers(), 100)
