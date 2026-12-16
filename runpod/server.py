@@ -215,36 +215,62 @@ def _sdpa_math_varlen(q, k, v, q_seqlen, kv_seqlen):
     return result[0] if len(result) == 1 else torch.cat(result, dim=0)
 
 
-def _sdpa_sequence_lengths(cumulative):
-    offsets = cumulative.tolist()
-    if len(offsets) < 2 or offsets[0] != 0:
-        raise ValueError("Invalid cumulative sequence lengths")
-    return [b - a for a, b in zip(offsets, offsets[1:])]
+def _sparse_sdpa_math(q, kv=None, v=None):
+    """Replacement for the full sparse-attention callable at its model call site.
 
-
-class _SparseMathAttention:
-    """Scoped adapter for the upstream full-attention module's three calls.
-
-    The original upstream dispatcher and tensor/coordinate handling remain
-    unchanged. These methods intentionally accept only its current signatures.
-    No native FlashAttention computation is executed through this adapter.
+    Accept the three positional forms used by SparseMultiHeadAttention:
+    packed QKV, Q + packed KV, or separate Q/K/V. Preserve original sequence
+    boundaries and the query tensor's layout, coordinates and caches.
     """
-    @staticmethod
-    def flash_attn_varlen_qkvpacked_func(qkv, cu_seqlens, max_seqlen):
+    import torch
+    from trellis2.modules.sparse import VarLenTensor
+
+    def flatten(tensor, packed=None):
+        if isinstance(tensor, VarLenTensor):
+            feats = tensor.feats
+            lengths = []
+            offset = 0
+            for segment in tensor.layout:
+                if segment.start != offset or segment.step not in (None, 1) or segment.stop <= offset:
+                    raise ValueError("SDPA Math requires contiguous nonempty sequence layout")
+                lengths.append(segment.stop - offset)
+                offset = segment.stop
+            if offset != feats.shape[0]:
+                raise ValueError("SDPA Math sequence layout does not cover features")
+        elif isinstance(tensor, torch.Tensor):
+            if tensor.ndim != (5 if packed else 4):
+                raise ValueError("Unexpected dense attention tensor rank")
+            batch, length = tensor.shape[:2]
+            feats = tensor.reshape(batch * length, *tensor.shape[2:])
+            lengths = [length] * batch
+        else:
+            raise TypeError("Unsupported attention tensor")
+        if feats.ndim != (4 if packed else 3) or (packed and feats.shape[1] != packed):
+            raise ValueError("Unexpected packed attention feature shape")
+        return feats, lengths
+
+    query = q
+    if kv is None:
+        if v is not None or not isinstance(q, VarLenTensor):
+            raise ValueError("Expected variable-length packed QKV")
+        qkv, q_lengths = flatten(q, 3)
         q, k, v = qkv.unbind(dim=1)
-        lengths = _sdpa_sequence_lengths(cu_seqlens)
-        return _sdpa_math_varlen(q, k, v, lengths, lengths)
+        kv_lengths = q_lengths
+    else:
+        q, q_lengths = flatten(q)
+        if v is None:
+            packed_kv, kv_lengths = flatten(kv, 2)
+            k, v = packed_kv.unbind(dim=1)
+        else:
+            k, kv_lengths = flatten(kv)
+            v, v_lengths = flatten(v)
+            if kv_lengths != v_lengths:
+                raise ValueError("SDPA Math K/V sequence lengths differ")
 
-    @staticmethod
-    def flash_attn_varlen_kvpacked_func(q, kv, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv):
-        k, v = kv.unbind(dim=1)
-        return _SparseMathAttention.flash_attn_varlen_func(
-            q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv)
-
-    @staticmethod
-    def flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv):
-        return _sdpa_math_varlen(q, k, v, _sdpa_sequence_lengths(cu_seqlens_q),
-                                 _sdpa_sequence_lengths(cu_seqlens_kv))
+    result = _sdpa_math_varlen(q, k, v, q_lengths, kv_lengths)
+    if isinstance(query, VarLenTensor):
+        return query.replace(result)
+    return result.reshape(*query.shape[:2], *result.shape[1:])
 
 
 @contextmanager
@@ -266,7 +292,7 @@ def low_resolution_shape_attention(pipeline, pipeline_type):
         from torch.nn.attention import SDPBackend, sdpa_kernel
         from trellis2.modules.attention import config as attention
         from trellis2.modules.sparse import config as sparse_config
-        from trellis2.modules.sparse.attention import full_attn
+        from trellis2.modules.sparse.attention import modules as sparse_attention_modules
 
         previous = attention.BACKEND, sparse_config.ATTN
         if previous != ("flash_attn", "flash_attn"):
@@ -274,9 +300,9 @@ def low_resolution_shape_attention(pipeline, pipeline_type):
         log.info("1536 cascade: SDPA Math enabled only for 512 shape flow sampler")
         attention.BACKEND = "sdpa"
         try:
-            # Override only the full-attention module's lazy backend binding.
-            # Keep Microsoft's source and global sparse configuration intact.
-            with patch.object(full_attn, "flash_attn", _SparseMathAttention, create=True), \
+            # Patch the exact global callable resolved by SparseMultiHeadAttention.forward.
+            # Do not modify upstream files or intercept its internal imports.
+            with patch.object(sparse_attention_modules, "sparse_scaled_dot_product_attention", _sparse_sdpa_math), \
                     sdpa_kernel(SDPBackend.MATH):
                 return original(model, *args, **kwargs)
         finally:
