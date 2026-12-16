@@ -79,7 +79,8 @@ def collect(args, store, settings):
             row.update(revision=manifest.get("revision"), seconds=manifest.get("seconds"),
                        decoded_resolution=manifest.get("decoded_resolution"))
             prefix = f"queue-jobs/{job}/attempts/{manifest['attempt_id']}/"
-            keys = [("device-memory.json", prefix + "device-memory.json")]
+            keys = [("device-memory.json", prefix + "device-memory.json"),
+                    ("performance-timing.json", prefix + "performance-timing.json")]
             profile = manifest.get("profile_prefix")
             if profile:
                 keys += [(name, profile + name) for name in ("events.jsonl", "nvidia-smi-before.txt")]
