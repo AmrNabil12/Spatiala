@@ -155,6 +155,34 @@ def patched_performance_pipeline(source):
     return result
 
 
+
+# Apply sampler changes to the installed runtime only; keep the repository
+# copy byte-identical to the recorded Microsoft revision.
+STOCK_SAMPLER_BLOB = "5ff72b84221f210f6cb06684bdf13aedc6cf20c3"
+SAMPLER_SIGNATURE = '        tqdm_desc: str = "Sampling",\n        **kwargs'
+SAMPLER_SIGNATURE_NEW = '        tqdm_desc: str = "Sampling",\n        retain_history: bool = True,\n        **kwargs'
+SAMPLER_HISTORY = "            ret.pred_x_t.append(out.pred_x_prev)\n            ret.pred_x_0.append(out.pred_x_0)"
+SAMPLER_HISTORY_NEW = """            if retain_history:
+                ret.pred_x_t.append(out.pred_x_prev)
+                ret.pred_x_0.append(out.pred_x_0)
+            else:
+                # Pipeline consumers read only .samples. Keep all Euler/CFG math.
+                del out"""
+
+
+def patched_performance_sampler(source):
+    import hashlib
+    raw = source.encode("utf-8")
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+    if (blob != STOCK_SAMPLER_BLOB or source.count(SAMPLER_SIGNATURE) != 1
+            or source.count(SAMPLER_HISTORY) != 1):
+        raise ValueError("Unexpected upstream Euler sampler source; refusing performance patch")
+    result = source.replace(SAMPLER_SIGNATURE, SAMPLER_SIGNATURE_NEW, 1)
+    result = result.replace(SAMPLER_HISTORY, SAMPLER_HISTORY_NEW, 1)
+    compile(result, "flow_euler.py", "exec")
+    return result
+
+
 # This is a private cache owned by the native backend. Its backward-only
 # tensors have no readers during this inference call. Preserve all forward
 # data and the original native cache construction; never detach weights.
@@ -280,6 +308,9 @@ if __name__ == "__main__":
     import sys
     path = Path(sys.argv[1])
     decoder = Path(sys.argv[2])
+    sampler = Path(sys.argv[3])
     verify_native_contract()
+    sampler_source = patched_performance_sampler(sampler.read_text())
     path.write_text(patched_performance_pipeline(patched_pipeline(path.read_text())))
     decoder.write_text(patched_decoder(decoder.read_text()))
+    sampler.write_text(sampler_source)
