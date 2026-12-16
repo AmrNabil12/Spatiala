@@ -64,11 +64,13 @@ class DriveTests(unittest.TestCase):
 
     def test_download_worker_limit_and_default(self):
         with patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(download_workers(), 20)
-        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "100"}):
             self.assertEqual(download_workers(), 100)
-        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "101"}):
-            with self.assertRaisesRegex(ValueError, "1-100"):
+        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "1000"}):
+            self.assertEqual(download_workers(), 1000)
+        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "auto", "SPATIALA_DRIVE_DOWNLOAD_MAX_WORKERS": "1000"}):
+            self.assertEqual(download_workers(), 1000)
+        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "1001"}):
+            with self.assertRaisesRegex(ValueError, "1-1000"):
                 download_workers()
 
     def test_real_probe_uses_twenty_ranges(self):
@@ -101,6 +103,31 @@ class DriveTests(unittest.TestCase):
         self.assertTrue(all(a[1] + 1 == b[0] for a, b in zip(spans, spans[1:])))
         self.assertEqual(len(download_spans(16 * 1024**2, 100)), 16)
 
+    def test_size_proportional_ceiling(self):
+        mib = 1024**2
+        for size, expected in [(mib // 2, 1), (10*mib, 10), (100*mib, 100),
+                               (500*mib, 500), (1000*mib, 1000), (2048*mib, 1000)]:
+            spans = download_spans(size, 1000)
+            self.assertEqual(len(spans), expected)
+            self.assertEqual(spans[0][0], 0)
+            self.assertEqual(spans[-1][1], size - 1)
+            self.assertTrue(all(a[1] + 1 == b[0] for a, b in zip(spans, spans[1:])))
+
+    def test_rate_limit_stops_without_retry(self):
+        response = Mock()
+        response.status_code = 429
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        session = Mock()
+        session.__enter__ = Mock(return_value=session)
+        session.__exit__ = Mock(return_value=False)
+        session.get.return_value = response
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("pipeline.drive_store.open_download_session", return_value=session):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                    download_ranges(FID, Path(tmp) / "partial", 4, 1)
+        self.assertEqual(session.get.call_count, 1)
+
     def test_hundred_parallel_ranges(self):
         data = b"0123456789abcdefghij" * 10
         requested = []
@@ -126,7 +153,7 @@ class DriveTests(unittest.TestCase):
                 return Response(start, end)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "partial"
-            with patch("pipeline.drive_store.PARALLEL_MIN_BYTES", 2), patch("pipeline.drive_store.open_download_session", side_effect=Session):
+            with patch("pipeline.drive_store.PARALLEL_MIN_BYTES", 2), patch("pipeline.drive_store.open_download_session", side_effect=lambda auth: Session()):
                 download_ranges(FID, path, len(data), 100)
             self.assertEqual(path.read_bytes(), data)
             self.assertCountEqual(requested, [(i, i + 1) for i in range(0, len(data), 2)])
@@ -161,7 +188,7 @@ class DriveTests(unittest.TestCase):
                 return Response(start, end)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "partial"
-            with patch("pipeline.drive_store.PARALLEL_MIN_BYTES", 4), patch("pipeline.drive_store.open_download_session", side_effect=Session):
+            with patch("pipeline.drive_store.PARALLEL_MIN_BYTES", 4), patch("pipeline.drive_store.open_download_session", side_effect=lambda auth: Session()):
                 download_ranges(FID, path, len(data), 4)
             self.assertEqual(path.read_bytes(), data)
             self.assertCountEqual(requests, [(0, 3), (2, 3), (4, 7), (8, 11), (12, 15)])

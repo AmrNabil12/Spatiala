@@ -5,6 +5,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Event, Lock
@@ -23,8 +24,9 @@ CHUNK_SIZE = 8 * 1024**2
 DOWNLOAD_CHUNK_SIZE = 1024**2
 DOWNLOAD_SOCKET_TIMEOUT = 30
 PARALLEL_MIN_BYTES = 1024**2
-DEFAULT_DOWNLOAD_WORKERS = 20
-MAX_DOWNLOAD_WORKERS = 100
+DEFAULT_DOWNLOAD_WORKERS = 100
+MAX_DOWNLOAD_WORKERS = 1000
+DOWNLOAD_REQUESTS_PER_SECOND = 20
 LOG = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{10,150}")
 FIELDS = "id,name,size,sha256Checksum,md5Checksum,parents,trashed"
@@ -99,16 +101,41 @@ def md5_file(path):
     return h.hexdigest()
 
 def download_workers():
-    workers = int(os.environ.get("SPATIALA_DRIVE_DOWNLOAD_WORKERS", str(DEFAULT_DOWNLOAD_WORKERS)))
+    value = os.environ.get("SPATIALA_DRIVE_DOWNLOAD_WORKERS", "auto").strip().lower()
+    # Auto scales by file size up to a conservative default; opt in to higher caps.
+    workers = int(os.environ.get("SPATIALA_DRIVE_DOWNLOAD_MAX_WORKERS", str(DEFAULT_DOWNLOAD_WORKERS))
+                  if value == "auto" else value)
     if not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
         raise ValueError(f"Drive download workers must be 1-{MAX_DOWNLOAD_WORKERS}")
     return workers
 
-def open_download_session():
-    # Each thread owns its own authenticated HTTP session and credential instance.
-    from google.auth.transport.requests import AuthorizedSession
-    return AuthorizedSession(drive_credentials(), refresh_timeout=DOWNLOAD_SOCKET_TIMEOUT,
-                             max_refresh_attempts=1)
+class DownloadAuth:
+    """Share one token refresh across the file's independent HTTP sessions."""
+    def __init__(self):
+        self.lock = Lock()
+        self.credentials = None
+
+    def __call__(self, request):
+        from google.auth.transport.requests import Request
+        from requests import Session
+        with self.lock:
+            if self.credentials is None:
+                self.credentials = drive_credentials()
+            with Session() as session:
+                transport = Request(session=session)
+                def bounded_request(*args, **kwargs):
+                    kwargs["timeout"] = DOWNLOAD_SOCKET_TIMEOUT
+                    return transport(*args, **kwargs)
+                headers = {}
+                self.credentials.before_request(bounded_request, request.method, request.url, headers)
+            request.headers.update(headers)
+        return request
+
+def open_download_session(auth):
+    from requests import Session
+    session = Session()
+    session.auth = auth
+    return session
 
 def download_spans(total, workers):
     if total <= 0 or not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
@@ -127,6 +154,19 @@ def download_ranges(fid, partial, total, workers):
         f.truncate(total)
     url = "https://www.googleapis.com/drive/v3/files/" + fid
     lock, stop = Lock(), Event()
+    auth = DownloadAuth()
+    request_lock = Lock()
+    next_request = time.monotonic()
+
+    def pace_request():
+        nonlocal next_request
+        with request_lock:
+            now = time.monotonic()
+            scheduled = max(now, next_request)
+            next_request = scheduled + 1 / DOWNLOAD_REQUESTS_PER_SECOND
+        if stop.wait(max(0, scheduled - time.monotonic())):
+            raise RuntimeError("Range transfer cancelled")
+
     started = last_time = time.monotonic()
     received = last_bytes = 0
     LOG.info("Drive downloading %s: 0.00 / %.2f MiB (0.0%%) | %d connection(s)",
@@ -148,15 +188,20 @@ def download_ranges(fid, partial, total, workers):
     def fetch(span):
         pos, end = span
         failures = 0
-        with open_download_session() as session, partial.open("r+b", buffering=0) as out:
+        with open_download_session(auth) as session, partial.open("r+b", buffering=0) as out:
             while pos <= end:
                 if stop.is_set():
                     raise RuntimeError("Range transfer cancelled")
                 try:
+                    pace_request()
                     with session.get(url, params={"alt": "media", "supportsAllDrives": "true"},
                                      headers={"Range": f"bytes={pos}-{end}", "Accept-Encoding": "identity"},
                                      stream=True, timeout=(15, DOWNLOAD_SOCKET_TIMEOUT)) as response:
-                        if response.status_code == 429 or 500 <= response.status_code <= 599:
+                        if response.status_code in (403, 429):
+                            stop.set()
+                            raise RuntimeError(f"Drive HTTP {response.status_code}: transfer stopped; "
+                                               "check quota/permissions and retry later with fewer connections")
+                        if 500 <= response.status_code <= 599:
                             raise OSError("Transient Drive HTTP status")
                         if response.status_code != 206:
                             raise ValueError(f"Drive range request returned HTTP {response.status_code}")
@@ -186,7 +231,7 @@ def download_ranges(fid, partial, total, workers):
                     if failures >= 3:
                         raise RuntimeError("Drive range retries exhausted (" + type(exc).__name__ + ")") from None
                     LOG.warning("Drive range retry %d/2 at byte %d (%s)", failures, pos, type(exc).__name__)
-                    if stop.wait(2 ** (failures - 1)):
+                    if stop.wait(2 ** (failures - 1) + random.random()):
                         raise RuntimeError("Range transfer cancelled")
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
