@@ -8,7 +8,7 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention
 
-from runpod.server import low_resolution_shape_attention, _sdpa_math_varlen, _sparse_sdpa_math
+from runpod.server import low_resolution_shape_attention, _sdpa_math_varlen, _sparse_sdpa_math, _sdpa_efficient_varlen
 from trellis2.modules.attention import config as dense
 from trellis2.modules.sparse import config as sparse
 from trellis2.modules.sparse.attention import modules as sparse_attention_modules
@@ -154,6 +154,60 @@ class LowResolutionSDPATests(unittest.TestCase):
         self.assertIs(seen[2][2], original_attention)
         self.assertIs(seen[4][2], original_attention)
         self.assertIs(seen[5][2], original_attention)
+
+    def test_hybrid_routing_and_restoration(self):
+        from functools import partial
+        from runpod import server
+        low, high = object(), object()
+        packed = VarLenTensor.from_tensor_list([torch.randn(3, 3, 2, 8), torch.randn(4, 3, 2, 8)])
+        query = VarLenTensor.from_tensor_list([torch.randn(3, 2, 8), torch.randn(4, 2, 8)])
+        kv = torch.randn(2, 5, 2, 2, 8)
+        original = sparse_attention_modules.sparse_scaled_dot_product_attention
+        def sample(model):
+            fn = sparse_attention_modules.sparse_scaled_dot_product_attention
+            self.assertIsInstance(fn, partial)
+            self.assertEqual(fn.keywords, {"chunk_queries": True, "efficient_self": True})
+            return fn(packed), fn(query, kv)
+        pipeline = SimpleNamespace(shape_slat_sampler=SimpleNamespace(sample=sample),
+            models={"shape_slat_flow_model_512": low, "shape_slat_flow_model_1024": high})
+        env = {"SPATIALA_1536_LR_SDPA_MATH": "0", "SPATIALA_1536_HR_SDPA_MATH": "0",
+               "SPATIALA_1536_HR_SDPA_HYBRID": "1"}
+        # CPU has no efficient CUDA kernel. Substitute the Math reference
+        # only in this routing test; production never falls back.
+        with patch.object(dense, "BACKEND", "flash_attn"), patch.object(sparse, "ATTN", "flash_attn"):
+            with patch.dict(os.environ, env):
+                with patch.object(server, "_sdpa_efficient_varlen", wraps=_sdpa_math_varlen) as efficient:
+                    with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                        a, b = pipeline.shape_slat_sampler.sample(high)
+                        self.assertEqual(efficient.call_count, 1)
+                        self.assertTrue(torch.equal(a.feats, _sparse_sdpa_math(packed).feats))
+                        self.assertTrue(torch.equal(b.feats, _sparse_sdpa_math(query, kv).feats))
+                    self.assertIs(sparse_attention_modules.sparse_scaled_dot_product_attention, original)
+                with patch.object(server, "_sdpa_efficient_varlen", side_effect=RuntimeError("no kernel")):
+                    with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                        with self.assertRaisesRegex(RuntimeError, "no kernel"):
+                            pipeline.shape_slat_sampler.sample(high)
+                    self.assertIs(sparse_attention_modules.sparse_scaled_dot_product_attention, original)
+                    self.assertEqual(dense.BACKEND, "flash_attn")
+            with patch.dict(os.environ, {**env, "SPATIALA_1536_HR_SDPA_MATH": "1"}):
+                with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                    with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                        pass
+
+    def test_efficient_forces_backend_and_keeps_full_sequences(self):
+        from contextlib import nullcontext
+        q = torch.randn(7, 2, 8)
+        k = torch.randn(9, 2, 8)
+        v = torch.randn(9, 2, 8)
+        expected = _sdpa_math_varlen(q, k, v, [3, 4], [4, 5])
+        with patch("torch.nn.attention.sdpa_kernel", return_value=nullcontext()) as backend:
+            with patch("torch.nn.functional.scaled_dot_product_attention",
+                       wraps=scaled_dot_product_attention) as calls:
+                actual = _sdpa_efficient_varlen(q, k, v, [3, 4], [4, 5])
+        backend.assert_called_once_with(SDPBackend.EFFICIENT_ATTENTION)
+        self.assertEqual(calls.call_count, 2)
+        self.assertEqual([c.args[1].shape[-2] for c in calls.call_args_list], [4, 5])
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
     def test_large_matrix_guard(self):
         q = torch.empty(8192, 16, 1)
