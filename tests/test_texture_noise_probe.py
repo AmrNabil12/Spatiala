@@ -47,3 +47,17 @@ class TextureNoiseTests(unittest.TestCase):
             self.assertTrue(report["complete"])
             self.assertNotEqual(report["original_noise"]["feats"],report["effective_noise"]["feats"])
             self.assertEqual(report["original_noise"]["coords"],report["effective_noise"]["coords"])
+
+    def test_transport_uses_existing_archive(self):
+        from runpod.stream_worker import collect_reports
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            attempt=root/"attempt"
+            attempt.mkdir()
+            (attempt/"texture-noise-report.json").write_text("{}")
+            paths, omitted=collect_reports(root,attempt)
+            self.assertEqual(omitted,[])
+            self.assertEqual([p.name for p in paths],["diagnostics.zip"])
+            with zipfile.ZipFile(paths[0]) as z:
+                self.assertEqual(z.read("texture-noise-report.json"),b"{}")

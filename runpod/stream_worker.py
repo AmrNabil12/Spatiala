@@ -27,7 +27,7 @@ else:
 LOG = logging.getLogger(__name__)
 
 def collect_reports(directory, attempt_dir):
-    paths = [attempt_dir / n for n in ("device-memory.json", "performance-timing.json", "texture-noise-report.json")]
+    paths = [attempt_dir / n for n in ("device-memory.json", "performance-timing.json")]
     paths = [p for p in paths if p.is_file()]
     # Bound extra diagnostic traffic. Keep the regular reports separate.
     allowed = {"events.jsonl", "nvidia-smi-before.txt", "nvidia-smi-oom.txt",
@@ -37,8 +37,9 @@ def collect_reports(directory, attempt_dir):
                          and p.suffix in (".json", ".png", ".npz"))
     material_files = sorted(p for p in (attempt_dir / "material-trace").glob("*") if p.is_file()
                             and p.suffix in (".json", ".npz"))
+    texture_report = attempt_dir / "texture-noise-report.json"
     omitted = []
-    if candidates or stage_files or material_files:
+    if candidates or stage_files or material_files or texture_report.is_file():
         archive = directory / "diagnostics.zip"
         used = 0
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -56,6 +57,8 @@ def collect_reports(directory, attempt_dir):
                     continue
                 z.write(p, p.relative_to(attempt_dir).as_posix())
                 stage_bytes += p.stat().st_size
+            if texture_report.is_file():
+                z.write(texture_report, texture_report.name)
             material_bytes = 0
             for p in material_files:
                 if material_bytes + p.stat().st_size > 384 * 1024**2:

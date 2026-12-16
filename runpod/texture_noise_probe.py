@@ -11,6 +11,9 @@ if __package__:
 else:
     from geometry_fingerprint import fingerprint_value
 
+def sparse_fingerprint(value):
+    return {"coords": fingerprint_value(value.coords), "feats": fingerprint_value(value.feats)}
+
 def replacement_noise(noise, seed):
     import torch
     # Upstream creates its noise on CPU and transfers to the pipeline device.
@@ -43,17 +46,17 @@ def texture_noise_probe(directory, engine, params):
         report["calls"] += 1
         if report["calls"] != 1 or "concat_cond" not in kwargs:
             raise RuntimeError("Unexpected texture sampler invocation")
-        report["original_noise"] = fingerprint_value(noise)
-        report["shape_condition"] = fingerprint_value(kwargs["concat_cond"])
+        report["original_noise"] = sparse_fingerprint(noise)
+        report["shape_condition"] = sparse_fingerprint(kwargs["concat_cond"])
         report["image_condition"] = {k: fingerprint_value(kwargs[k]) for k in ("cond", "neg_cond") if k in kwargs}
         if seed is not None:
             noise = replacement_noise(noise, seed)
-        report["effective_noise"] = fingerprint_value(noise)
+        report["effective_noise"] = sparse_fingerprint(noise)
         if report["original_noise"]["coords"] != report["effective_noise"]["coords"]:
             raise RuntimeError("Texture noise substitution changed sparse coordinates")
         save()
         result = original(model, noise, *args, **kwargs)
-        report["sampled_texture_latent"] = fingerprint_value(result.samples)
+        report["sampled_texture_latent"] = sparse_fingerprint(result.samples)
         report["complete"] = True
         save()
         return result
