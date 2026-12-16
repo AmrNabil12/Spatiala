@@ -91,6 +91,33 @@ class PerformanceTiming:
                 self.warnings.append("Export instrumentation incomplete: " + type(error).__name__)
             yield
 
+    @contextmanager
+    def observe_pipeline(self, engine):
+        """Measure stage wall times without synchronizing CUDA or changing tensors."""
+        pipeline = getattr(engine, "_pipeline", None)
+        if not self.enabled or pipeline is None:
+            yield
+            return
+        from functools import wraps
+        from unittest.mock import patch
+        with ExitStack() as cleanup:
+            for name in ("preprocess_image", "get_cond", "sample_sparse_structure",
+                         "sample_shape_slat", "sample_shape_slat_cascade",
+                         "sample_tex_slat", "decode_shape_slat", "decode_tex_slat",
+                         "decode_latent"):
+                original = getattr(pipeline, name, None)
+                if not callable(original):
+                    self.warnings.append("pipeline." + name + " unavailable")
+                    continue
+                def wrap(fn, key):
+                    @wraps(fn)
+                    def observed(*args, **kwargs):
+                        with self.span(key):
+                            return fn(*args, **kwargs)
+                    return observed
+                cleanup.enter_context(patch.object(pipeline, name, wrap(original, "pipeline." + name)))
+            yield
+
     def save(self, directory, engine):
         if not self.enabled:
             return
@@ -99,7 +126,7 @@ class PerformanceTiming:
                 "SPATIALA_DUAL_GRID_ROI", "SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE",
                 "SPATIALA_VANILLA_EXPORT", "SPATIALA_GPU_TIER", "SPATIALA_REVISION",
                 "ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND",
-                "SPATIALA_1536_SPARSE_SDPA", "SPATIALA_1536_LR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_HYBRID", "SPATIALA_1536_LR_SDPA_EFFICIENT_BF16")
+                "SPATIALA_1536_SPARSE_SDPA", "SPATIALA_1536_LR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_HYBRID", "SPATIALA_1536_LR_SDPA_EFFICIENT_BF16", "SPATIALA_REUSE_COND_RESIDENCY")
         publish_json(directory / "performance-timing.json", {
             "marks": self.marks, "calls": self.calls, "sources": self.sources,
             "warnings": self.warnings, "gpu": getattr(engine, "gpu_name", None),
@@ -177,7 +204,7 @@ class QueueWorker:
                         if engine.status != 'ready':
                             raise RuntimeError('Model initialization failed: ' + str(engine.error))
                         metadata = {}
-                        with timing.observe_export():
+                        with timing.observe_export(), timing.observe_pipeline(engine):
                             with timing.span('generate_glb'):
                                 engine.generate_glb(image, params, directory / 'generation.tmp.glb',
                                                     on_stage=progress, profile_dir=directory,
