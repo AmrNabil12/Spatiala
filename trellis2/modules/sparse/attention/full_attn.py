@@ -9,40 +9,6 @@ __all__ = [
 ]
 
 
-# Diagnostic-only math SDPA. Keep each original variable-length sequence
-# independent; do not pad, truncate, window, or mix samples.
-def _sdpa_math_varlen(q, k, v, q_seqlen, kv_seqlen):
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-    from torch.nn.functional import scaled_dot_product_attention
-
-    if len(q_seqlen) != len(kv_seqlen) or not q_seqlen:
-        raise ValueError("SDPA Math requires matching nonempty sequence layouts")
-    if sum(q_seqlen) != q.shape[0] or sum(kv_seqlen) != k.shape[0] or k.shape[0] != v.shape[0]:
-        raise ValueError("SDPA Math sequence layout does not cover Q/K/V")
-    # A single FP32 score matrix is not the whole SDPA workspace. Refuse
-    # unexpectedly large attention calls; the existing GPU allocator cap
-    # and device monitor remain active for all allocations.
-    score_limit = 2 * 1024**3
-    element_bytes = max(4, q.element_size(), k.element_size(), v.element_size())
-    for q_len, kv_len in zip(q_seqlen, kv_seqlen):
-        if min(q_len, kv_len) <= 0:
-            raise ValueError("SDPA Math diagnostic requires positive sequence lengths")
-        if q.shape[1] * q_len * kv_len * element_bytes > score_limit:
-            raise RuntimeError("SDPA Math diagnostic score matrix exceeds 2 GiB guard")
-    result = []
-    q_start = kv_start = 0
-    with sdpa_kernel(SDPBackend.MATH):
-        for q_len, kv_len in zip(q_seqlen, kv_seqlen):
-            q_part = q[q_start:q_start + q_len].transpose(0, 1).unsqueeze(0)
-            k_part = k[kv_start:kv_start + kv_len].transpose(0, 1).unsqueeze(0)
-            v_part = v[kv_start:kv_start + kv_len].transpose(0, 1).unsqueeze(0)
-            out = scaled_dot_product_attention(q_part, k_part, v_part, dropout_p=0.0, is_causal=False)
-            result.append(out.squeeze(0).transpose(0, 1))
-            q_start += q_len
-            kv_start += kv_len
-    return result[0] if len(result) == 1 else torch.cat(result, dim=0)
-
-
 @overload
 def sparse_scaled_dot_product_attention(qkv: VarLenTensor) -> VarLenTensor:
     """
@@ -227,12 +193,6 @@ def sparse_scaled_dot_product_attention(*args, **kwargs):
             out = flash_attn.flash_attn_varlen_kvpacked_func(q, kv, cu_seqlens_q, cu_seqlens_kv, max(q_seqlen), max(kv_seqlen))
         elif num_all_args == 3:
             out = flash_attn.flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_kv, max(q_seqlen), max(kv_seqlen))
-    elif config.ATTN == 'sdpa_math':
-        if num_all_args == 1:
-            q, k, v = qkv.unbind(dim=1)
-        elif num_all_args == 2:
-            k, v = kv.unbind(dim=1)
-        out = _sdpa_math_varlen(q, k, v, q_seqlen, kv_seqlen)
     elif config.ATTN == 'flash_attn_3':
         if 'flash_attn_3' not in globals():
             import flash_attn_interface as flash_attn_3
