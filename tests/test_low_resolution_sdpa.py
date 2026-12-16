@@ -8,10 +8,11 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention
 
-from runpod.server import low_resolution_shape_attention
+from runpod.server import low_resolution_shape_attention, _sdpa_math_varlen, _SparseMathAttention
 from trellis2.modules.attention import config as dense
 from trellis2.modules.sparse import config as sparse
-from trellis2.modules.sparse.attention.full_attn import _sdpa_math_varlen, sparse_scaled_dot_product_attention
+from trellis2.modules.sparse.attention import full_attn
+from trellis2.modules.sparse.attention.full_attn import sparse_scaled_dot_product_attention
 from trellis2.modules.sparse import VarLenTensor
 
 
@@ -33,7 +34,7 @@ class LowResolutionSDPATests(unittest.TestCase):
         packed = VarLenTensor.from_tensor_list([torch.randn(3, 3, 2, 8), torch.randn(4, 3, 2, 8)])
         qkv = packed.feats
         q, k, v = qkv.unbind(1)
-        with patch.object(sparse, "ATTN", "sdpa_math"):
+        with patch.object(sparse, "ATTN", "flash_attn"), patch.object(full_attn, "flash_attn", _SparseMathAttention, create=True):
             result = sparse_scaled_dot_product_attention(packed)
             self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, k, v, [3, 4], [3, 4])))
             query = VarLenTensor.from_tensor_list([q[:3], q[3:]])
@@ -41,12 +42,14 @@ class LowResolutionSDPATests(unittest.TestCase):
             keys, values = kv.reshape(10, 2, 2, 8).unbind(1)
             result = sparse_scaled_dot_product_attention(query, kv)
             self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, keys, values, [3, 4], [5, 5])))
+            result = sparse_scaled_dot_product_attention(query, kv[:, :, 0], kv[:, :, 1])
+            self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, keys, values, [3, 4], [5, 5])))
 
     def test_scope_and_restoration(self):
         low, high = object(), object()
         calls = []
         def sample(model, *args, **kwargs):
-            calls.append((model, dense.BACKEND, sparse.ATTN))
+            calls.append((model, dense.BACKEND, sparse.ATTN, getattr(full_attn, "flash_attn", None) is _SparseMathAttention))
             if kwargs.get("fail"):
                 raise RuntimeError("failure")
             return model
@@ -67,9 +70,9 @@ class LowResolutionSDPATests(unittest.TestCase):
                 with low_resolution_shape_attention(pipeline, "1536_cascade"):
                     sampler.sample(low)
         self.assertEqual(calls, [
-            (low, "sdpa", "sdpa_math"), (high, "flash_attn", "flash_attn"),
-            (low, "sdpa", "sdpa_math"), (low, "flash_attn", "flash_attn"),
-            (low, "flash_attn", "flash_attn"),
+            (low, "sdpa", "flash_attn", True), (high, "flash_attn", "flash_attn", False),
+            (low, "sdpa", "flash_attn", True), (low, "flash_attn", "flash_attn", False),
+            (low, "flash_attn", "flash_attn", False),
         ])
 
     def test_large_matrix_guard(self):
