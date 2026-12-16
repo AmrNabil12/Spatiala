@@ -33,8 +33,10 @@ def collect_reports(directory, attempt_dir):
     allowed = {"events.jsonl", "nvidia-smi-before.txt", "nvidia-smi-oom.txt",
                "memory-summary.txt", "traceback.txt", "live-tensors.jsonl", "snapshot.pickle"}
     candidates = sorted(p for p in attempt_dir.glob("profile-*/*") if p.is_file() and p.name in allowed)
+    stage_files = sorted(p for p in (attempt_dir / "geometry-depth").glob("*") if p.is_file()
+                         and p.suffix in (".json", ".png", ".npz"))
     omitted = []
-    if candidates:
+    if candidates or stage_files:
         archive = directory / "diagnostics.zip"
         used = 0
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -44,6 +46,14 @@ def collect_reports(directory, attempt_dir):
                     continue
                 z.write(p, p.relative_to(attempt_dir).as_posix())
                 used += p.stat().st_size
+            # Separate bounded diagnostic allowance; never truncate an individual file.
+            stage_bytes = 0
+            for p in stage_files:
+                if stage_bytes + p.stat().st_size > 256 * 1024**2:
+                    omitted.append(str(p.relative_to(attempt_dir)))
+                    continue
+                z.write(p, p.relative_to(attempt_dir).as_posix())
+                stage_bytes += p.stat().st_size
         paths.append(archive)
     return paths, omitted
 
