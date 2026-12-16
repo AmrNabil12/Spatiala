@@ -25,7 +25,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("images", nargs="*", type=Path, help="one or more input images")
     p.add_argument('--resume-job', type=Path, help='resume a saved job-receipt.json without resubmitting')
     p.add_argument("--backend", choices=["trellis2"], default="trellis2")
-    p.add_argument("--transport", choices=["runpod_queue_s3", "runpod_queue_stream"],
+    p.add_argument("--transport", choices=["runpod_queue_s3", "runpod_queue_stream", "runpod_queue_drive"],
                    help="opt-in experimental stream delivery; requires explicit endpoint ID")
     p.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     # TRELLIS.2 RunPod options

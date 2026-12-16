@@ -16,13 +16,13 @@ if __package__:
     from .queue_handler import QueueWorker
     from .global_weights import GlobalWeights
     from pipeline.job_protocol import identifier
-    from pipeline.stream_protocol import TRANSPORT, MAX_INPUT, file_info, frames
+    from pipeline.stream_protocol import TRANSPORT, DRIVE_TRANSPORT, MAX_INPUT, file_info, frames
 else:
     from artifact_store import ArtifactStore
     from queue_handler import QueueWorker
     from global_weights import GlobalWeights
     from job_protocol import identifier
-    from stream_protocol import TRANSPORT, MAX_INPUT, file_info, frames
+    from stream_protocol import TRANSPORT, DRIVE_TRANSPORT, MAX_INPUT, file_info, frames
 
 LOG = logging.getLogger(__name__)
 
@@ -56,8 +56,11 @@ class StreamWorker:
 
     def __call__(self, event):
         body = event.get("input")
-        if not isinstance(body, dict) or body.get("transport") != TRANSPORT:
-            raise ValueError("This endpoint requires runpod_queue_stream")
+        if not isinstance(body, dict) or body.get("transport") not in (TRANSPORT, DRIVE_TRANSPORT):
+            raise ValueError("This endpoint requires stream or Drive transport")
+        want_drive = body["transport"] == DRIVE_TRANSPORT
+        if want_drive and os.getenv("SPATIALA_TRANSPORT") != DRIVE_TRANSPORT:
+            raise ValueError("Drive transport must be enabled on the endpoint")
         job = identifier(body.get("client_job_id"))
         attempt = uuid.uuid4().hex
         root = os.environ.get("SPATIALA_STREAM_WORKDIR") or None
@@ -116,6 +119,26 @@ class StreamWorker:
                     result["omitted_diagnostics"] = omitted
             infos = [file_info(p) for p in paths]
             result["worker_seconds_before_stream"] = time.monotonic() - started
+            if want_drive and paths:
+                upload_start = time.monotonic()
+                try:
+                    if __package__:
+                        from pipeline.drive_store import publish_drive
+                    else:
+                        from drive_store import publish_drive
+                    completed = publish_drive(paths, infos, result, directory, job, attempt)
+                except Exception as exc:
+                    # Never log exception text: it may contain OAuth or resumable session URLs.
+                    LOG.warning("Drive upload failed (%s); using stream fallback", type(exc).__name__)
+                    result.update(delivery="stream_fallback", drive_error_type=type(exc).__name__,
+                                  drive_failed_seconds=time.monotonic() - upload_start)
+                else:
+                    LOG.info("Drive delivery complete: %.2f seconds", completed["drive_total_upload_seconds"])
+                    yield {"v": 1, "kind": "final", "job": job, "attempt": attempt,
+                           "files": [], "result": completed}
+                    return
+            elif want_drive:
+                result["delivery"] = "stream_fallback"
             for p, info in zip(paths, infos):
                 yield from frames(p, info, job, attempt)
             yield {"v": 1, "kind": "final", "job": job, "attempt": attempt,

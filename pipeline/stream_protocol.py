@@ -14,6 +14,7 @@ except ImportError:
     from job_protocol import sha256_file, identifier
 
 TRANSPORT = "runpod_queue_stream"
+DRIVE_TRANSPORT = "runpod_queue_drive"
 CHUNK = 600 * 1024
 MAX_INPUT = 7_000_000
 MAX_FILE = 2 * 1024**3

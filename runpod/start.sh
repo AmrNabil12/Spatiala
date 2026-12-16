@@ -22,7 +22,7 @@ export SPATIALA_WORKER_MODE=queue
 STORAGE_ROOT=/runpod-volume
 export SPATIALA_TRANSPORT="${SPATIALA_TRANSPORT:-runpod_queue_s3}"
 python -c 'import torch; from gpu_policy import validate_cuda; print(validate_cuda(torch))'
-if [[ "$SPATIALA_TRANSPORT" == runpod_queue_stream ]]; then
+if [[ "$SPATIALA_TRANSPORT" == runpod_queue_stream || "$SPATIALA_TRANSPORT" == runpod_queue_drive ]]; then
     mountpoint -q "$STORAGE_ROOT" || { echo "Global Volume mount required" >&2; exit 1; }
     export SPATIALA_STREAM_WORKDIR=/opt/spatiala-runtime/jobs
     export HF_HOME=/opt/spatiala-runtime/hf

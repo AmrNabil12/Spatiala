@@ -13,17 +13,24 @@ import uuid
 import httpx
 from .job_protocol import SCHEMA_VERSION, fingerprint, identifier, validate_glb, validate_manifest, sha256_file
 from .runpod_queue_client import RunpodQueueClient, save_receipt
-from .stream_protocol import TRANSPORT, MAX_INPUT, Receiver, digest
+from .stream_protocol import TRANSPORT, DRIVE_TRANSPORT, MAX_INPUT, Receiver, digest
 
 LOG = logging.getLogger(__name__)
 
 class StreamClient(RunpodQueueClient):
-    def __init__(self, settings, http_client=None):
+    def __init__(self, settings, http_client=None, transport=TRANSPORT):
         super().__init__(settings, None, http_client)
+        if transport not in (TRANSPORT, DRIVE_TRANSPORT):
+            raise ValueError("Unsupported stream transport")
+        self.transport = transport
 
     def _submit(self, body, receipt, receipt_path):
         self._validate_config()
-        receipt.update(transport=TRANSPORT, endpoint_id=self.settings.endpoint_id,
+        if self.transport == DRIVE_TRANSPORT:
+            from .drive_store import folder_id, credential_info
+            credential_info()
+            receipt["drive_folder_id"] = folder_id()
+        receipt.update(transport=self.transport, endpoint_id=self.settings.endpoint_id,
                        state="SUBMISSION_UNKNOWN", execution_timeout_ms=self.execution_timeout_ms())
         save_receipt(receipt_path, receipt)
         try:
@@ -44,7 +51,7 @@ class StreamClient(RunpodQueueClient):
         data = Path(image).read_bytes()
         job = uuid.uuid4().hex
         sha = digest(data)
-        body = {"transport": TRANSPORT, "schema_version": SCHEMA_VERSION,
+        body = {"transport": self.transport, "schema_version": SCHEMA_VERSION,
                 "client_job_id": job, "input_sha256": sha, "params": params,
                 "image_b64": base64.b64encode(data).decode("ascii")}
         receipt = {"schema_version": SCHEMA_VERSION, "client_job_id": job,
@@ -56,14 +63,14 @@ class StreamClient(RunpodQueueClient):
         if type(mib) is not int or not 1 <= mib <= 200:
             raise ValueError("Probe must be 1-200 MiB")
         job = uuid.uuid4().hex
-        return self._submit({"transport": TRANSPORT, "client_job_id": job, "probe_mib": mib},
+        return self._submit({"transport": self.transport, "client_job_id": job, "probe_mib": mib},
                             {"schema_version": SCHEMA_VERSION, "client_job_id": job, "probe_mib": mib}, receipt_path)
 
     def download(self, receipt_path, destination):
         receipt_path = Path(receipt_path)
         receipt = json.loads(receipt_path.read_text())
         job = identifier(receipt["client_job_id"])
-        if receipt.get("transport") != TRANSPORT or receipt.get("endpoint_id") != self.settings.endpoint_id:
+        if receipt.get("transport") != self.transport or receipt.get("endpoint_id") != self.settings.endpoint_id:
             raise ValueError("Receipt transport or endpoint mismatch")
         if receipt.get("schema_version") != SCHEMA_VERSION:
             raise ValueError("Unsupported receipt schema")
@@ -123,7 +130,54 @@ class StreamClient(RunpodQueueClient):
                 raise TimeoutError("Stream incomplete; resume receipt before retention expires")
             if not entries:
                 time.sleep(max(.1, min(self.settings.poll_interval, 2)))
-        result = receiver.assemble(final)
+        result = final["result"]
+        if self.transport == DRIVE_TRANSPORT and result.get("delivery") == "google_drive":
+            from .drive_store import DriveStore, folder_id, validate_delivery
+            if folder_id() != receipt.get("drive_folder_id"):
+                raise ValueError("Drive folder differs from receipt")
+            if final["files"]:
+                raise ValueError("Unexpected binary stream for Drive delivery")
+            if not probe and result.get("status") == "completed":
+                validate_manifest(result, job, receipt["request_fingerprint"])
+            rows = validate_delivery(result, receipt["drive_folder_id"], job, final["attempt"], probe)
+            # Persist the cloud result before download. No queue resubmission on interruption.
+            save_receipt(directory / "manifest.json", result)
+            if receipt.get("state") != "DRIVE_READY":
+                while True:
+                    try:
+                        status = self._api("GET", "status/" + queue_id).get("status")
+                    except httpx.HTTPStatusError as exc:
+                        if exc.response.status_code != 404:
+                            raise
+                        # The completed upload manifest was already saved; queue retention may expire.
+                        LOG.warning("Queue record unavailable; recovering using verified cloud manifest")
+                        break
+                    if status == "COMPLETED":
+                        break
+                    if status in {"FAILED", "CANCELLED", "TIMED_OUT"}:
+                        LOG.warning("Queue terminal state %s after upload manifest; recovering artifacts", status)
+                        break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Cloud manifest received; resume after queue completion")
+                    time.sleep(max(.1, min(self.settings.poll_interval, 2)))
+                receipt["state"] = "DRIVE_READY"
+                save_receipt(receipt_path, receipt)
+            LOG.info("Drive upload finished: %.2f seconds; downloading locally after job completion",
+                     result["drive_total_upload_seconds"])
+            started = time.monotonic()
+            store = DriveStore()
+            try:
+                for row in rows:
+                    store.download(row, directory)
+            except Exception as exc:
+                # Preserve receipt and final manifest without leaking session URLs.
+                raise RuntimeError("Drive download failed (" + type(exc).__name__ +
+                                   "); resume the receipt, do not regenerate") from None
+            LOG.info("Drive local download and verification: %.2f seconds", time.monotonic() - started)
+        else:
+            if self.transport == DRIVE_TRANSPORT:
+                LOG.warning("Drive not used; receiving fallback stream (%s)", result.get("drive_error_type", "no artifacts"))
+            result = receiver.assemble(final)
         save_receipt(directory / "manifest.json", result)
         if result.get("status") != "completed":
             receipt["state"] = "FAILED"
@@ -152,20 +206,27 @@ def main():
     p.add_argument("--endpoint-id", required=True)
     p.add_argument("--api-key", default=os.getenv("RUNPOD_API_KEY"))
     p.add_argument("--probe-mib", type=int, default=100)
+    p.add_argument("--transport", choices=[TRANSPORT, DRIVE_TRANSPORT], default=TRANSPORT)
     p.add_argument("--output-dir", type=Path, required=True)
     p.add_argument("--resume", action="store_true")
     a = p.parse_args()
     logging.basicConfig(level=logging.INFO)
     a.output_dir.mkdir(parents=True, exist_ok=True)
     receipt = a.output_dir / "job-receipt.json"
-    c = StreamClient(Trellis2Settings(endpoint_id=a.endpoint_id, api_key=a.api_key))
+    transport = json.loads(receipt.read_text())["transport"] if a.resume else a.transport
+    c = StreamClient(Trellis2Settings(endpoint_id=a.endpoint_id, api_key=a.api_key), transport=transport)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     start = time.monotonic()
     if not a.resume:
         if receipt.exists():
             raise FileExistsError("Existing receipt; use --resume")
         c.submit_probe(a.probe_mib, receipt)
     c.download(receipt, a.output_dir / "transport-test.bin")
-    print("Verified stream in %.2f seconds (including queue/worker startup)" % (time.monotonic() - start))
+    result = json.loads((a.output_dir / "manifest.json").read_text())
+    print("Verified delivery=%s in %.2f seconds (including startup and local download)" %
+          (result.get("delivery", "stream"), time.monotonic() - start))
+    if transport == DRIVE_TRANSPORT and result.get("delivery") != "google_drive":
+        raise SystemExit("Drive benchmark did not pass; fallback succeeded, see manifest.json")
 
 if __name__ == "__main__":
     main()

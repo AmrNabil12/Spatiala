@@ -248,7 +248,7 @@ class QueueWorker:
 
 def main():
     import runpod as sdk
-    if os.getenv("SPATIALA_TRANSPORT", "runpod_queue_s3") == "runpod_queue_stream":
+    if os.getenv("SPATIALA_TRANSPORT", "runpod_queue_s3") in ("runpod_queue_stream", "runpod_queue_drive"):
         if __package__:
             from .stream_worker import StreamWorker
         else:

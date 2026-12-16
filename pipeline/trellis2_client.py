@@ -36,7 +36,7 @@ class Trellis2RemoteReconstructor:
     def __init__(self, settings=None, http_client=None, volume_store=None):
         self.settings = settings or Trellis2Settings()
         self.transport = os.getenv('SPATIALA_TRANSPORT', 'runpod_queue_s3')
-        if self.transport not in ('runpod_queue_s3', 'runpod_queue_stream'):
+        if self.transport not in ('runpod_queue_s3', 'runpod_queue_stream', 'runpod_queue_drive'):
             raise ValueError('Unsupported transport')
         if any(os.getenv(k) for k in ('TRELLIS2_POD_URL', 'TRELLIS2_API_KEY',
                                       'TRELLIS2_1536_POD_URL', 'TRELLIS2_1536_API_KEY')):
@@ -46,11 +46,11 @@ class Trellis2RemoteReconstructor:
 
     def _queue(self, pipeline_type=None, texture_size=None, transport=None):
         transport = transport or self.transport
-        if transport == 'runpod_queue_stream':
+        if transport in ('runpod_queue_stream', 'runpod_queue_drive'):
             if not self.settings.endpoint_id.strip():
                 raise ValueError('Streaming requires an explicit experimental --endpoint-id')
             from .stream_client import StreamClient
-            return StreamClient(resolve_queue(self.settings, pipeline_type, texture_size), self._http)
+            return StreamClient(resolve_queue(self.settings, pipeline_type, texture_size), self._http, transport=transport)
         if transport != 'runpod_queue_s3':
             raise ValueError('Unsupported receipt transport')
         if self._volume is None:
