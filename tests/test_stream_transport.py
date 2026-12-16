@@ -56,6 +56,36 @@ class StreamTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 GlobalWeights(root / "bad", remote).hydrate()
 
+    def test_parallel_cache_hydration_and_corruption_cleanup(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, restored = root / "remote", root / "restored"
+            rows = {}
+            for i in range(6):
+                name = f"models--org--model/blobs/{i:064x}"
+                payload = bytes([i]) * (4096 + i)
+                p = remote / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(payload)
+                rows[name] = {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+            (remote / "manifest.json").write_text(json.dumps(rows))
+            with patch.dict(os.environ, {"SPATIALA_GLOBAL_HYDRATE_WORKERS": "4"}):
+                self.assertTrue(GlobalWeights(restored, remote).hydrate())
+                for name in rows:
+                    self.assertEqual((remote / name).read_bytes(), (restored / name).read_bytes())
+                self.assertTrue(GlobalWeights(restored, remote).hydrate())
+                bad = next(iter(rows))
+                (remote / bad).write_bytes(b"corrupt")
+                failed = root / "failed"
+                with self.assertRaisesRegex(ValueError, "checksum"):
+                    GlobalWeights(failed, remote).hydrate()
+                self.assertFalse((failed / bad).exists())
+                self.assertEqual(list(failed.rglob(".hydrate-*")), [])
+            with patch.dict(os.environ, {"SPATIALA_GLOBAL_HYDRATE_WORKERS": "9"}):
+                with self.assertRaisesRegex(ValueError, "1-8"):
+                    GlobalWeights(root / "invalid", remote).hydrate()
+
     def test_probe_worker_and_client(self):
         from types import SimpleNamespace
         from runpod.stream_worker import StreamWorker

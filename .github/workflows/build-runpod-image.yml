@@ -95,7 +95,8 @@ jobs:
               "pipeline/drive_store.py", "pipeline/stream_client.py",
               "runpod/Dockerfile", "runpod/Dockerfile.perf-overlay",
               "runpod/perf_overlay.py", "runpod/memory_only.py",
-              "runpod/queue_handler.py", "tests/test_drive_transport.py",
+              "runpod/queue_handler.py", "runpod/global_weights.py", "runpod/stream_worker.py",
+              "tests/test_stream_transport.py", "tests/test_drive_transport.py",
               "tests/test_gpu_performance_next.py", "tests/test_perf_overlay.py",
           }
           changed = set(sys.stdin.read().splitlines())

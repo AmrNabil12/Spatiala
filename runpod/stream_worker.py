@@ -92,12 +92,19 @@ class StreamWorker:
                 (staged / "input.png").write_bytes(image)
                 self.worker.store = store
                 result = None
+                hydration_seconds = 0.0
+                hydration_attempted = False
                 try:
                     if self.cache is None:
                         self.cache = GlobalWeights()
                     if not self.hydrated:
-                        self.cache.hydrate()
-                        self.hydrated = True
+                        hydration_attempted = True
+                        hydrate_started = time.monotonic()
+                        try:
+                            self.cache.hydrate()
+                            self.hydrated = True
+                        finally:
+                            hydration_seconds = time.monotonic() - hydrate_started
                     original = {k: body[k] for k in ("schema_version", "client_job_id", "input_sha256", "params")}
                     result = self.worker({**event, "input": original})
                     # Seed only under the explicit single-writer flag, after a successful load/generation.
@@ -112,6 +119,8 @@ class StreamWorker:
                     result = {"status": "failed", "job_id": job, "error_type": type(exc).__name__}
                 finally:
                     self.worker.store = None
+                result["global_hydration_seconds"] = hydration_seconds
+                result["global_hydration_attempted"] = hydration_attempted
                 attempts = list((staged / "attempts").glob("*"))
                 if len(attempts) == 1:
                     reports, omitted = collect_reports(directory, attempts[0])
