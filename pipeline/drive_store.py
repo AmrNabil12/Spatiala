@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event, Lock
 
 try:
     from .job_protocol import sha256_file
@@ -20,6 +22,7 @@ DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
 CHUNK_SIZE = 8 * 1024**2
 DOWNLOAD_CHUNK_SIZE = 1024**2
 DOWNLOAD_SOCKET_TIMEOUT = 30
+PARALLEL_MIN_BYTES = 8 * 1024**2
 LOG = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{10,150}")
 FIELDS = "id,name,size,sha256Checksum,md5Checksum,parents,trashed"
@@ -48,14 +51,17 @@ def credential_info():
     # Never accept a token URI supplied by arbitrary credential data.
     return {k: info[k] for k in ("client_id", "client_secret", "refresh_token", "scopes")}
 
-def open_service(timeout=None):
+def drive_credentials():
     from google.oauth2.credentials import Credentials
-    from googleapiclient.discovery import build
     info = credential_info()
-    credentials = Credentials(token=None, refresh_token=info["refresh_token"],
+    return Credentials(token=None, refresh_token=info["refresh_token"],
                               token_uri="https://oauth2.googleapis.com/token",
                               client_id=info["client_id"], client_secret=info["client_secret"],
                               scopes=info["scopes"])
+
+def open_service(timeout=None):
+    from googleapiclient.discovery import build
+    credentials = drive_credentials()
     if timeout is not None:
         import httplib2
         from google_auth_httplib2 import AuthorizedHttp
@@ -89,6 +95,108 @@ def md5_file(path):
         for b in iter(lambda: f.read(1024**2), b""):
             h.update(b)
     return h.hexdigest()
+
+def download_workers():
+    workers = int(os.environ.get("SPATIALA_DRIVE_DOWNLOAD_WORKERS", "4"))
+    if not 1 <= workers <= 8:
+        raise ValueError("Drive download workers must be 1-8")
+    return workers
+
+def open_download_session():
+    # Each thread owns its own authenticated HTTP session and credential instance.
+    from google.auth.transport.requests import AuthorizedSession
+    return AuthorizedSession(drive_credentials(), refresh_timeout=DOWNLOAD_SOCKET_TIMEOUT,
+                             max_refresh_attempts=1)
+
+def download_ranges(fid, partial, total, workers):
+    """Stream disjoint ranges into a private temporary file; retry at the written offset."""
+    fid = valid_id(fid)
+    if total <= 0 or not 1 <= workers <= 8:
+        raise ValueError("Invalid range download parameters")
+    workers = min(workers, max(1, total // PARALLEL_MIN_BYTES))
+    spans = [(total * i // workers, total * (i + 1) // workers - 1)
+             for i in range(workers)]
+    partial = Path(partial)
+    with partial.open("wb") as f:
+        f.truncate(total)
+    url = "https://www.googleapis.com/drive/v3/files/" + fid
+    lock, stop = Lock(), Event()
+    started = last_time = time.monotonic()
+    received = last_bytes = 0
+    LOG.info("Drive downloading %s: 0.00 / %.2f MiB (0.0%%) | %d connection(s)",
+             partial.name, total / 1024**2, workers)
+
+    def progress(n):
+        nonlocal received, last_time, last_bytes
+        with lock:
+            received += n
+            now = time.monotonic()
+            if received == total or received - last_bytes >= 1024**2 or now - last_time >= 2:
+                speed = received / max(now - started, .001)
+                LOG.info("Drive downloading %s: %.2f / %.2f MiB (%.1f%%) | %.2f MiB/s | ETA %.0fs",
+                         partial.name, received / 1024**2, total / 1024**2,
+                         100 * received / total, speed / 1024**2,
+                         (total - received) / speed)
+                last_time, last_bytes = now, received
+
+    def fetch(span):
+        pos, end = span
+        failures = 0
+        with open_download_session() as session, partial.open("r+b", buffering=0) as out:
+            while pos <= end:
+                if stop.is_set():
+                    raise RuntimeError("Range transfer cancelled")
+                try:
+                    with session.get(url, params={"alt": "media", "supportsAllDrives": "true"},
+                                     headers={"Range": f"bytes={pos}-{end}", "Accept-Encoding": "identity"},
+                                     stream=True, timeout=(15, DOWNLOAD_SOCKET_TIMEOUT)) as response:
+                        if response.status_code == 429 or 500 <= response.status_code <= 599:
+                            raise OSError("Transient Drive HTTP status")
+                        if response.status_code != 206:
+                            raise ValueError(f"Drive range request returned HTTP {response.status_code}")
+                        expected = f"bytes {pos}-{end}/{total}"
+                        if response.headers.get("Content-Range") != expected:
+                            raise ValueError("Drive Content-Range mismatch")
+                        if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                            raise ValueError("Drive range response unexpectedly encoded")
+                        for data in response.iter_content(chunk_size=256 * 1024):
+                            if stop.is_set():
+                                raise RuntimeError("Range transfer cancelled")
+                            if not data:
+                                continue
+                            if len(data) > end - pos + 1:
+                                raise ValueError("Drive range response exceeded expected length")
+                            out.seek(pos)
+                            if out.write(data) != len(data):
+                                raise ValueError("Incomplete local range write")
+                            pos += len(data)
+                            progress(len(data))
+                        if pos <= end:
+                            raise OSError("Drive range response ended early")
+                except OSError as exc:
+                    if pos > end:
+                        return
+                    failures += 1
+                    if failures >= 3:
+                        raise RuntimeError("Drive range retries exhausted (" + type(exc).__name__ + ")") from None
+                    LOG.warning("Drive range retry %d/2 at byte %d (%s)", failures, pos, type(exc).__name__)
+                    if stop.wait(2 ** (failures - 1)):
+                        raise RuntimeError("Range transfer cancelled")
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = [pool.submit(fetch, span) for span in spans]
+        try:
+            for future in as_completed(pending):
+                future.result()
+        except BaseException:
+            stop.set()
+            for future in pending:
+                future.cancel()
+            raise
+    if received != total:
+        raise ValueError("Drive range transfer length mismatch")
+    with partial.open("r+b") as f:
+        os.fsync(f.fileno())
 
 class DriveStore:
     def __init__(self, service=None, folder=None):
@@ -133,27 +241,30 @@ class DriveStore:
         verify_remote(meta, self.folder, row["remote_name"], info["bytes"], info["sha256"], row["md5"])
         partial = path.with_name("." + path.name + ".drive-partial")
         try:
-            with partial.open("wb") as f:
-                req = self.service.files().get_media(fileId=fid, supportsAllDrives=True)
-                downloader = MediaIoBaseDownload(f, req, chunksize=DOWNLOAD_CHUNK_SIZE)
-                done = False
-                started = time.monotonic()
-                total = info["bytes"]
-                LOG.info("Drive downloading %s: 0.00 / %.2f MiB (0.0%%); waiting for first chunk", path.name, total / 1024**2)
-                while not done:
-                    previous = f.tell()
-                    _, done = downloader.next_chunk(num_retries=2)
-                    received = f.tell()
-                    if received > total or (received <= previous and not done):
-                        raise ValueError("Drive download returned invalid byte progress")
-                    elapsed = max(time.monotonic() - started, .001)
-                    speed = received / elapsed
-                    eta = max(0, total - received) / speed if speed else 0
-                    LOG.info("Drive downloading %s: %.2f / %.2f MiB (%.1f%%) | %.2f MiB/s | ETA %.0fs",
-                             path.name, received / 1024**2, total / 1024**2,
-                             100 * received / total if total else 100, speed / 1024**2, eta)
-                f.flush()
-                os.fsync(f.fileno())
+            if info["bytes"] >= PARALLEL_MIN_BYTES:
+                download_ranges(fid, partial, info["bytes"], download_workers())
+            else:
+                with partial.open("wb") as f:
+                    req = self.service.files().get_media(fileId=fid, supportsAllDrives=True)
+                    downloader = MediaIoBaseDownload(f, req, chunksize=DOWNLOAD_CHUNK_SIZE)
+                    done = False
+                    started = time.monotonic()
+                    total = info["bytes"]
+                    LOG.info("Drive downloading %s: 0.00 / %.2f MiB (0.0%%); waiting for first chunk", path.name, total / 1024**2)
+                    while not done:
+                        previous = f.tell()
+                        _, done = downloader.next_chunk(num_retries=2)
+                        received = f.tell()
+                        if received > total or (received <= previous and not done):
+                            raise ValueError("Drive download returned invalid byte progress")
+                        elapsed = max(time.monotonic() - started, .001)
+                        speed = received / elapsed
+                        eta = max(0, total - received) / speed if speed else 0
+                        LOG.info("Drive downloading %s: %.2f / %.2f MiB (%.1f%%) | %.2f MiB/s | ETA %.0fs",
+                                 path.name, received / 1024**2, total / 1024**2,
+                                 100 * received / total if total else 100, speed / 1024**2, eta)
+                    f.flush()
+                    os.fsync(f.fileno())
             LOG.info("Drive verifying SHA-256: %s", path.name)
             if partial.stat().st_size != info["bytes"] or sha256_file(partial) != info["sha256"]:
                 raise ValueError("Downloaded Drive artifact failed SHA-256 verification")

@@ -10,7 +10,7 @@ import unittest
 import uuid
 from unittest.mock import patch, Mock
 
-from pipeline.drive_store import verify_remote, validate_delivery, publish_drive, DriveStore, DOWNLOAD_CHUNK_SIZE, DOWNLOAD_SOCKET_TIMEOUT
+from pipeline.drive_store import verify_remote, validate_delivery, publish_drive, DriveStore, DOWNLOAD_CHUNK_SIZE, DOWNLOAD_SOCKET_TIMEOUT, download_ranges
 from pipeline.stream_protocol import DRIVE_TRANSPORT, file_info
 from pipeline.stream_client import StreamClient
 from pipeline.runpod_queue_client import save_receipt
@@ -61,6 +61,56 @@ class DriveTests(unittest.TestCase):
                 self.assertTrue(any("100.0%" in line for line in logs.output))
                 self.assertTrue(any("Drive verified" in line for line in logs.output))
                 self.assertFalse((root / ".transport-test.bin.drive-partial").exists())
+
+    def test_parallel_ranges_retry_exact_offset(self):
+        data = b"abcdefghijklmnoq"
+        requests = []
+        failed = set()
+        class Response:
+            status_code = 206
+            def __init__(self, start, end):
+                self.start, self.end = start, end
+                self.headers = {"Content-Range": f"bytes {start}-{end}/{len(data)}"}
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def iter_content(self, chunk_size):
+                if self.start == 0 and 0 not in failed:
+                    failed.add(0)
+                    yield data[:2]
+                    raise OSError("simulated connection loss")
+                yield data[self.start:self.end + 1]
+        class Session:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def get(self, url, **kwargs):
+                start, end = map(int, kwargs["headers"]["Range"].removeprefix("bytes=").split("-"))
+                requests.append((start, end))
+                return Response(start, end)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "partial"
+            with patch("pipeline.drive_store.PARALLEL_MIN_BYTES", 4), patch("pipeline.drive_store.open_download_session", side_effect=Session):
+                download_ranges(FID, path, len(data), 4)
+            self.assertEqual(path.read_bytes(), data)
+            self.assertCountEqual(requests, [(0, 3), (2, 3), (4, 7), (8, 11), (12, 15)])
+
+    def test_parallel_rejects_wrong_content_range(self):
+        response = Mock()
+        response.status_code = 206
+        response.headers = {"Content-Range": "bytes 1-3/4"}
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        session = Mock()
+        session.__enter__ = Mock(return_value=session)
+        session.__exit__ = Mock(return_value=False)
+        session.get.return_value = response
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("pipeline.drive_store.open_download_session", return_value=session):
+                with self.assertRaisesRegex(ValueError, "Content-Range mismatch"):
+                    download_ranges(FID, Path(tmp) / "partial", 4, 1)
 
     def test_probe_upload_manifest_last(self):
         with tempfile.TemporaryDirectory() as tmp:
