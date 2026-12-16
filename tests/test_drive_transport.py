@@ -10,7 +10,7 @@ import unittest
 import uuid
 from unittest.mock import patch, Mock
 
-from pipeline.drive_store import verify_remote, validate_delivery, publish_drive, DriveStore, DOWNLOAD_CHUNK_SIZE, DOWNLOAD_SOCKET_TIMEOUT, download_ranges
+from pipeline.drive_store import verify_remote, validate_delivery, publish_drive, DriveStore, DOWNLOAD_CHUNK_SIZE, DOWNLOAD_SOCKET_TIMEOUT, download_ranges, download_workers
 from pipeline.stream_protocol import DRIVE_TRANSPORT, file_info
 from pipeline.stream_client import StreamClient
 from pipeline.runpod_queue_client import save_receipt
@@ -61,6 +61,45 @@ class DriveTests(unittest.TestCase):
                 self.assertTrue(any("100.0%" in line for line in logs.output))
                 self.assertTrue(any("Drive verified" in line for line in logs.output))
                 self.assertFalse((root / ".transport-test.bin.drive-partial").exists())
+
+    def test_download_worker_limit_and_default(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(download_workers(), 5)
+        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "10"}):
+            self.assertEqual(download_workers(), 10)
+        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "11"}):
+            with self.assertRaisesRegex(ValueError, "1-10"):
+                download_workers()
+
+    def test_ten_parallel_ranges(self):
+        data = b"0123456789abcdefghij"
+        requested = []
+        class Response:
+            status_code = 206
+            def __init__(self, start, end):
+                self.start, self.end = start, end
+                self.headers = {"Content-Range": f"bytes {start}-{end}/{len(data)}"}
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def iter_content(self, chunk_size):
+                yield data[self.start:self.end + 1]
+        class Session:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def get(self, url, **kwargs):
+                start, end = map(int, kwargs["headers"]["Range"].removeprefix("bytes=").split("-"))
+                requested.append((start, end))
+                return Response(start, end)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "partial"
+            with patch("pipeline.drive_store.PARALLEL_MIN_BYTES", 2), patch("pipeline.drive_store.open_download_session", side_effect=Session):
+                download_ranges(FID, path, len(data), 10)
+            self.assertEqual(path.read_bytes(), data)
+            self.assertCountEqual(requested, [(i, i + 1) for i in range(0, len(data), 2)])
 
     def test_parallel_ranges_retry_exact_offset(self):
         data = b"abcdefghijklmnoq"

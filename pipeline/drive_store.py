@@ -23,6 +23,8 @@ CHUNK_SIZE = 8 * 1024**2
 DOWNLOAD_CHUNK_SIZE = 1024**2
 DOWNLOAD_SOCKET_TIMEOUT = 30
 PARALLEL_MIN_BYTES = 8 * 1024**2
+DEFAULT_DOWNLOAD_WORKERS = 5
+MAX_DOWNLOAD_WORKERS = 10
 LOG = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{10,150}")
 FIELDS = "id,name,size,sha256Checksum,md5Checksum,parents,trashed"
@@ -97,9 +99,9 @@ def md5_file(path):
     return h.hexdigest()
 
 def download_workers():
-    workers = int(os.environ.get("SPATIALA_DRIVE_DOWNLOAD_WORKERS", "4"))
-    if not 1 <= workers <= 8:
-        raise ValueError("Drive download workers must be 1-8")
+    workers = int(os.environ.get("SPATIALA_DRIVE_DOWNLOAD_WORKERS", str(DEFAULT_DOWNLOAD_WORKERS)))
+    if not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
+        raise ValueError(f"Drive download workers must be 1-{MAX_DOWNLOAD_WORKERS}")
     return workers
 
 def open_download_session():
@@ -111,7 +113,7 @@ def open_download_session():
 def download_ranges(fid, partial, total, workers):
     """Stream disjoint ranges into a private temporary file; retry at the written offset."""
     fid = valid_id(fid)
-    if total <= 0 or not 1 <= workers <= 8:
+    if total <= 0 or not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
         raise ValueError("Invalid range download parameters")
     workers = min(workers, max(1, total // PARALLEL_MIN_BYTES))
     spans = [(total * i // workers, total * (i + 1) // workers - 1)
