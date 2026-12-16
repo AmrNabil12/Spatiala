@@ -248,8 +248,20 @@ class QueueWorker:
 
 def main():
     import runpod as sdk
-    worker = QueueWorker()
-    sdk.serverless.start({'handler': worker, 'concurrency_modifier': lambda _: 1})
+    if os.getenv("SPATIALA_TRANSPORT", "runpod_queue_s3") == "runpod_queue_stream":
+        if __package__:
+            from .stream_worker import StreamWorker
+        else:
+            from stream_worker import StreamWorker
+        # A generator FUNCTION, not a callable instance, for SDK generator detection.
+        worker = StreamWorker()
+        def handler(event):
+            yield from worker(event)
+        sdk.serverless.start({"handler": handler, "concurrency_modifier": lambda _: 1,
+                              "return_aggregate_stream": False})
+    else:
+        worker = QueueWorker()
+        sdk.serverless.start({'handler': worker, 'concurrency_modifier': lambda _: 1})
 
 
 if __name__ == '__main__':

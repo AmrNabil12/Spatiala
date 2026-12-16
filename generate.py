@@ -25,6 +25,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("images", nargs="*", type=Path, help="one or more input images")
     p.add_argument('--resume-job', type=Path, help='resume a saved job-receipt.json without resubmitting')
     p.add_argument("--backend", choices=["trellis2"], default="trellis2")
+    p.add_argument("--transport", choices=["runpod_queue_s3", "runpod_queue_stream"],
+                   help="opt-in experimental stream delivery; requires explicit endpoint ID")
     p.add_argument("--output-dir", type=Path, default=OUTPUT_DIR)
     # TRELLIS.2 RunPod options
     p.add_argument('--endpoint-id', default=t.endpoint_id, help='override the pipeline-selected RunPod queue endpoint ID')
@@ -58,6 +60,9 @@ def main() -> int:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     args = parse_args()
+    if args.transport:
+        import os
+        os.environ["SPATIALA_TRANSPORT"] = args.transport
 
     missing = [str(p) for p in args.images if not p.is_file()]
     if missing:

@@ -149,7 +149,8 @@ RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
 # Frequently edited queue/protocol code is not required by the build-time patch
 # and smoke tests above. Keep these independent linked layers after the last RUN
 # so app-only changes need not unpack CUDA dependencies on a cold CI runner.
-COPY --link pipeline/job_protocol.py /app/
+COPY --link pipeline/job_protocol.py pipeline/stream_protocol.py /app/
+COPY --link runpod/stream_worker.py runpod/global_weights.py /app/
 COPY --link runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py runpod/device_memory.py /app/
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting

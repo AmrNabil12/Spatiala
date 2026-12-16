@@ -1,0 +1,122 @@
+"""Experimental stream transport. Reuse the original queue engine on private local disk."""
+import base64
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import uuid
+import zipfile
+
+if __package__:
+    from .artifact_store import ArtifactStore
+    from .queue_handler import QueueWorker
+    from .global_weights import GlobalWeights
+    from pipeline.job_protocol import identifier
+    from pipeline.stream_protocol import TRANSPORT, MAX_INPUT, file_info, frames
+else:
+    from artifact_store import ArtifactStore
+    from queue_handler import QueueWorker
+    from global_weights import GlobalWeights
+    from job_protocol import identifier
+    from stream_protocol import TRANSPORT, MAX_INPUT, file_info, frames
+
+LOG = logging.getLogger(__name__)
+
+def collect_reports(directory, attempt_dir):
+    paths = [attempt_dir / n for n in ("device-memory.json", "performance-timing.json")]
+    paths = [p for p in paths if p.is_file()]
+    # Bound extra diagnostic traffic. Keep the regular reports separate.
+    allowed = {"events.jsonl", "nvidia-smi-before.txt", "nvidia-smi-oom.txt",
+               "memory-summary.txt", "traceback.txt", "live-tensors.jsonl", "snapshot.pickle"}
+    candidates = sorted(p for p in attempt_dir.glob("profile-*/*") if p.is_file() and p.name in allowed)
+    omitted = []
+    if candidates:
+        archive = directory / "diagnostics.zip"
+        used = 0
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for p in candidates:
+                if used + p.stat().st_size > 64 * 1024**2:
+                    omitted.append(str(p.relative_to(attempt_dir)))
+                    continue
+                z.write(p, p.relative_to(attempt_dir).as_posix())
+                used += p.stat().st_size
+        paths.append(archive)
+    return paths, omitted
+
+class StreamWorker:
+    def __init__(self, worker=None, cache=None):
+        self.worker = worker or QueueWorker()
+        self.cache = cache
+        self.hydrated = False
+        self.lock = threading.Lock()
+
+    def __call__(self, event):
+        body = event.get("input")
+        if not isinstance(body, dict) or body.get("transport") != TRANSPORT:
+            raise ValueError("This endpoint requires runpod_queue_stream")
+        job = identifier(body.get("client_job_id"))
+        attempt = uuid.uuid4().hex
+        root = os.environ.get("SPATIALA_STREAM_WORKDIR") or None
+        with self.lock, tempfile.TemporaryDirectory(prefix="spatiala-", dir=root) as scratch:
+            directory = Path(scratch)
+            started = time.monotonic()
+            paths = []
+            if "probe_mib" in body:
+                if set(body) != {"transport", "client_job_id", "probe_mib"} or type(body["probe_mib"]) is not int or not 1 <= body["probe_mib"] <= 200:
+                    raise ValueError("Probe must be 1-200 MiB")
+                p = directory / "transport-test.bin"
+                with p.open("wb") as f:
+                    for _ in range(body["probe_mib"]):
+                        f.write(os.urandom(1024**2))
+                paths = [p]
+                result = {"status": "completed", "probe": True}
+            else:
+                if set(body) != {"transport", "schema_version", "client_job_id", "input_sha256", "params", "image_b64"}:
+                    raise ValueError("Invalid streaming generation request")
+                encoded = body["image_b64"]
+                if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_INPUT + 2) // 3):
+                    raise ValueError("Input exceeds inline request budget")
+                image = base64.b64decode(encoded, validate=True)
+                if not 0 < len(image) <= MAX_INPUT or hashlib.sha256(image).hexdigest() != body["input_sha256"]:
+                    raise ValueError("Input checksum or size mismatch")
+                store = ArtifactStore(directory, require_mount=False, quota_bytes=20 * 1024**3)
+                staged = store.job(job)
+                staged.mkdir(parents=True)
+                (staged / "input.png").write_bytes(image)
+                self.worker.store = store
+                result = None
+                try:
+                    if self.cache is None:
+                        self.cache = GlobalWeights()
+                    if not self.hydrated:
+                        self.cache.hydrate()
+                        self.hydrated = True
+                    original = {k: body[k] for k in ("schema_version", "client_job_id", "input_sha256", "params")}
+                    result = self.worker({**event, "input": original})
+                    # Seed only under the explicit single-writer flag, after a successful load/generation.
+                    try:
+                        self.cache.seed()
+                    except Exception:
+                        LOG.exception("Global weight seed failed; generated output remains valid")
+                        result["cache_seed_failed"] = True
+                    paths.append(directory / result["artifact"]["key"])
+                except Exception as exc:
+                    LOG.exception("Stream generation failed")
+                    result = {"status": "failed", "job_id": job, "error_type": type(exc).__name__}
+                finally:
+                    self.worker.store = None
+                attempts = list((staged / "attempts").glob("*"))
+                if len(attempts) == 1:
+                    reports, omitted = collect_reports(directory, attempts[0])
+                    paths.extend(reports)
+                    result["omitted_diagnostics"] = omitted
+            infos = [file_info(p) for p in paths]
+            result["worker_seconds_before_stream"] = time.monotonic() - started
+            for p, info in zip(paths, infos):
+                yield from frames(p, info, job, attempt)
+            yield {"v": 1, "kind": "final", "job": job, "attempt": attempt,
+                   "files": infos, "result": result}

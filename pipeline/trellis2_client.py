@@ -35,15 +35,24 @@ class Trellis2Result:
 class Trellis2RemoteReconstructor:
     def __init__(self, settings=None, http_client=None, volume_store=None):
         self.settings = settings or Trellis2Settings()
-        if os.getenv('SPATIALA_TRANSPORT', 'runpod_queue_s3') != 'runpod_queue_s3':
-            raise ValueError('Only runpod_queue_s3 transport is supported; migrate the endpoint')
+        self.transport = os.getenv('SPATIALA_TRANSPORT', 'runpod_queue_s3')
+        if self.transport not in ('runpod_queue_s3', 'runpod_queue_stream'):
+            raise ValueError('Unsupported transport')
         if any(os.getenv(k) for k in ('TRELLIS2_POD_URL', 'TRELLIS2_API_KEY',
                                       'TRELLIS2_1536_POD_URL', 'TRELLIS2_1536_API_KEY')):
             log.warning('Legacy GPU endpoint settings are ignored. Configure the two queue endpoint IDs.')
         self._volume = volume_store
         self._http = http_client
 
-    def _queue(self, pipeline_type=None, texture_size=None):
+    def _queue(self, pipeline_type=None, texture_size=None, transport=None):
+        transport = transport or self.transport
+        if transport == 'runpod_queue_stream':
+            if not self.settings.endpoint_id.strip():
+                raise ValueError('Streaming requires an explicit experimental --endpoint-id')
+            from .stream_client import StreamClient
+            return StreamClient(resolve_queue(self.settings, pipeline_type, texture_size), self._http)
+        if transport != 'runpod_queue_s3':
+            raise ValueError('Unsupported receipt transport')
         if self._volume is None:
             self._volume = VolumeStore(self.settings)
         return RunpodQueueClient(resolve_queue(self.settings, pipeline_type, texture_size), self._volume, self._http)
@@ -55,7 +64,8 @@ class Trellis2RemoteReconstructor:
     def resume(self, receipt_path):
         receipt_path = Path(receipt_path).resolve()
         receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-        queue = self._queue(receipt['params']['pipeline_type'], receipt['params']['texture_size'])
+        queue = self._queue(receipt['params']['pipeline_type'], receipt['params']['texture_size'],
+                            receipt.get('transport', 'runpod_queue_s3'))
         info = queue.download(receipt_path, receipt_path.parent / 'mesh.glb')
         params = info['params']
         name = safe_name(f"{info['name']}_{params['pipeline_type']}_{params['texture_size']}")
