@@ -65,10 +65,10 @@ class DriveTests(unittest.TestCase):
     def test_download_worker_limit_and_default(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(download_workers(), 20)
-        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "50"}):
-            self.assertEqual(download_workers(), 50)
-        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "51"}):
-            with self.assertRaisesRegex(ValueError, "1-50"):
+        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "100"}):
+            self.assertEqual(download_workers(), 100)
+        with patch.dict(os.environ, {"SPATIALA_DRIVE_DOWNLOAD_WORKERS": "101"}):
+            with self.assertRaisesRegex(ValueError, "1-100"):
                 download_workers()
 
     def test_real_probe_uses_twenty_ranges(self):
@@ -79,7 +79,7 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(spans[-1][1], total - 1)
         self.assertTrue(all(end - start + 1 == 5 * 1024**2 for start, end in spans))
         self.assertTrue(all(a[1] + 1 == b[0] for a, b in zip(spans, spans[1:])))
-        self.assertEqual(len(download_spans(16 * 1024**2, 20)), 8)
+        self.assertEqual(len(download_spans(16 * 1024**2, 20)), 16)
 
     def test_real_probe_uses_fifty_ranges(self):
         total = 100 * 1024**2
@@ -89,10 +89,20 @@ class DriveTests(unittest.TestCase):
         self.assertEqual(spans[-1][1], total - 1)
         self.assertTrue(all(end - start + 1 == 2 * 1024**2 for start, end in spans))
         self.assertTrue(all(a[1] + 1 == b[0] for a, b in zip(spans, spans[1:])))
-        self.assertEqual(len(download_spans(16 * 1024**2, 50)), 8)
+        self.assertEqual(len(download_spans(16 * 1024**2, 50)), 16)
 
-    def test_fifty_parallel_ranges(self):
-        data = b"0123456789abcdefghij" * 5
+    def test_real_probe_uses_hundred_ranges(self):
+        total = 100 * 1024**2
+        spans = download_spans(total, 100)
+        self.assertEqual(len(spans), 100)
+        self.assertEqual(spans[0][0], 0)
+        self.assertEqual(spans[-1][1], total - 1)
+        self.assertTrue(all(end - start + 1 == 1024**2 for start, end in spans))
+        self.assertTrue(all(a[1] + 1 == b[0] for a, b in zip(spans, spans[1:])))
+        self.assertEqual(len(download_spans(16 * 1024**2, 100)), 16)
+
+    def test_hundred_parallel_ranges(self):
+        data = b"0123456789abcdefghij" * 10
         requested = []
         class Response:
             status_code = 206
@@ -117,7 +127,7 @@ class DriveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "partial"
             with patch("pipeline.drive_store.PARALLEL_MIN_BYTES", 2), patch("pipeline.drive_store.open_download_session", side_effect=Session):
-                download_ranges(FID, path, len(data), 50)
+                download_ranges(FID, path, len(data), 100)
             self.assertEqual(path.read_bytes(), data)
             self.assertCountEqual(requested, [(i, i + 1) for i in range(0, len(data), 2)])
 
