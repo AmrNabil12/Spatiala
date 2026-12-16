@@ -1,0 +1,10 @@
+# Deliberately use bundled Dockerfile frontend (no Docker Hub dependency).
+# Exact Linux/amd64 image manifest of successful build #110.
+FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:d335e504ae82294bb617a97518c282a0dc6a770666afb784009311e3c492e2d9
+WORKDIR /app
+COPY runpod/memory_only.py runpod/perf_overlay.py /app/
+COPY trellis2/pipelines/trellis2_image_to_3d.py /tmp/spatiala-stock-pipeline.py
+RUN python /app/perf_overlay.py /tmp/spatiala-stock-pipeline.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_to_3d.py /opt/TRELLIS.2/trellis2/pipelines/samplers/flow_euler.py && rm /tmp/spatiala-stock-pipeline.py
+COPY pipeline/drive_store.py runpod/queue_handler.py /app/
+ARG SPATIALA_REVISION=unknown
+ENV SPATIALA_REVISION=${SPATIALA_REVISION}

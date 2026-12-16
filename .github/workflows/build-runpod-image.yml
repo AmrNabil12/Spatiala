@@ -79,12 +79,44 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Select verified runtime overlay or full build
+        id: recipe
+        shell: bash
+        run: |
+          recipe=runpod/Dockerfile
+          cache_tag="${{ steps.image.outputs.cache_tag }}"
+          if [[ "$GITHUB_REF" == refs/heads/investigation/production-performance ]]; then
+            base=29bfa62366d461f36f864f992f8b539567bd90a6
+            git fetch --no-tags --depth=1 origin "$base"
+            if git diff --name-only "$base" "$GITHUB_SHA" | python -c '
+          import sys
+          allowed = {
+              ".github/workflows/build-runpod-image.yml",
+              "pipeline/drive_store.py", "pipeline/stream_client.py",
+              "runpod/Dockerfile", "runpod/Dockerfile.perf-overlay",
+              "runpod/perf_overlay.py", "runpod/memory_only.py",
+              "runpod/queue_handler.py", "tests/test_drive_transport.py",
+              "tests/test_gpu_performance_next.py", "tests/test_perf_overlay.py",
+          }
+          changed = set(sys.stdin.read().splitlines())
+          unexpected = changed - allowed
+          if unexpected:
+              print("Full build required for:", sorted(unexpected), file=sys.stderr)
+              sys.exit(1)
+          '; then
+              recipe=runpod/Dockerfile.perf-overlay
+              cache_tag=buildcache-perf-overlay
+            fi
+          fi
+          echo "file=$recipe" >> "$GITHUB_OUTPUT"
+          echo "cache_tag=$cache_tag" >> "$GITHUB_OUTPUT"
+          echo "Using $recipe"
       - name: Build and publish worker
         uses: docker/build-push-action@v6
         with:
           builder: default
           context: .
-          file: runpod/Dockerfile
+          file: ${{ steps.recipe.outputs.file }}
           platforms: linux/amd64
           push: true
           tags: ${{ steps.image.outputs.tags }}
@@ -93,10 +125,10 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           # Reuse the cache published by this branch, including patched CUDA deps.
           cache-from: |
-            type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.image.outputs.cache_tag }}
+            type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.recipe.outputs.cache_tag }}
             type=registry,ref=${{ steps.image.outputs.name }}:buildcache
             type=registry,ref=${{ steps.image.outputs.legacy_cache }}
-          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.image.outputs.cache_tag }},mode=max
+          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.recipe.outputs.cache_tag }},mode=max
           build-args: |
             MAX_JOBS=2
             SPATIALA_REVISION=${{ github.sha }}
