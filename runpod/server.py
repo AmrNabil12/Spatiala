@@ -249,7 +249,7 @@ def _sdpa_efficient_varlen(q, k, v, q_seqlen, kv_seqlen):
     return result[0] if len(result) == 1 else torch.cat(result, dim=0)
 
 
-def _sparse_sdpa_math(q, kv=None, v=None, *, chunk_queries=False, efficient_self=False):
+def _sparse_sdpa_math(q, kv=None, v=None, *, chunk_queries=False, efficient_self=False, efficient_bf16=False):
     """Replacement for the full sparse-attention callable at its model call site.
 
     Accept the three positional forms used by SparseMultiHeadAttention:
@@ -302,7 +302,13 @@ def _sparse_sdpa_math(q, kv=None, v=None, *, chunk_queries=False, efficient_self
             if kv_lengths != v_lengths:
                 raise ValueError("SDPA Math K/V sequence lengths differ")
 
-    if efficient_self and is_self:
+    if efficient_bf16:
+        # Match the requested BF16 inputs explicitly, including cross-attention
+        # conditioning projections, and preserve the original query output dtype.
+        result = _sdpa_efficient_varlen(
+            q.to(torch.bfloat16), k.to(torch.bfloat16), v.to(torch.bfloat16),
+            q_lengths, kv_lengths).to(q.dtype)
+    elif efficient_self and is_self:
         result = _sdpa_efficient_varlen(q, k, v, q_lengths, kv_lengths)
     else:
         result = _sdpa_math_varlen(q, k, v, q_lengths, kv_lengths, chunk_queries=chunk_queries)
@@ -313,28 +319,32 @@ def _sparse_sdpa_math(q, kv=None, v=None, *, chunk_queries=False, efficient_self
 
 @contextmanager
 def low_resolution_shape_attention(pipeline, pipeline_type):
-    """Independent opt-in LR/HR SDPA Math for 1536 cascade shape samplers."""
+    """Independent opt-in LR/HR SDPA diagnostics for 1536 cascade shape samplers."""
     from functools import partial
 
     lr_setting = os.getenv("SPATIALA_1536_LR_SDPA_MATH", "0")
+    lr_efficient = os.getenv("SPATIALA_1536_LR_SDPA_EFFICIENT_BF16", "0")
     hr_setting = os.getenv("SPATIALA_1536_HR_SDPA_MATH", "0")
     hybrid_setting = os.getenv("SPATIALA_1536_HR_SDPA_HYBRID", "0")
-    if any(setting not in ("0", "1") for setting in (lr_setting, hr_setting, hybrid_setting)):
+    if any(setting not in ("0", "1") for setting in (lr_setting, lr_efficient, hr_setting, hybrid_setting)):
         raise ValueError("1536 SDPA flags must be 0 or 1")
+    if lr_setting == "1" and lr_efficient == "1":
+        raise ValueError("LR SDPA Math and efficient BF16 modes are mutually exclusive")
     if hr_setting == "1" and hybrid_setting == "1":
         raise ValueError("HR SDPA Math and hybrid modes are mutually exclusive")
-    if pipeline_type != "1536_cascade" or (lr_setting == hr_setting == hybrid_setting == "0"):
+    if pipeline_type != "1536_cascade" or (lr_setting == lr_efficient == hr_setting == hybrid_setting == "0"):
         yield
         return
     sampler = pipeline.shape_slat_sampler
-    low_model = pipeline.models["shape_slat_flow_model_512"] if lr_setting == "1" else None
+    low_model = pipeline.models["shape_slat_flow_model_512"] if "1" in (lr_setting, lr_efficient) else None
     high_model = pipeline.models["shape_slat_flow_model_1024"] if "1" in (hr_setting, hybrid_setting) else None
     original = sampler.sample
 
     def sample(model, *args, **kwargs):
         if low_model is not None and model is low_model:
             stage = "512"
-            math_attention = _sparse_sdpa_math
+            math_attention = (partial(_sparse_sdpa_math, efficient_bf16=True)
+                              if lr_efficient == "1" else _sparse_sdpa_math)
         elif high_model is not None and model is high_model:
             stage = "1024"
             if hybrid_setting == "1":
@@ -352,17 +362,22 @@ def low_resolution_shape_attention(pipeline, pipeline_type):
         if previous != ("flash_attn", "flash_attn"):
             raise RuntimeError("Shape SDPA Math requires original dense/sparse FlashAttention settings")
         if stage == "512":
-            log.info("1536 cascade: SDPA Math enabled only for 512 shape flow sampler")
+            if lr_efficient == "1":
+                log.info("1536 cascade: efficient BF16 SDPA enabled for 512 shape flow self/cross attention (full K/V; no fallback)")
+            else:
+                log.info("1536 cascade: SDPA Math enabled only for 512 shape flow sampler")
         elif hybrid_setting == "1":
             log.info("1536 cascade: HR hybrid SDPA enabled (efficient self-attention; bounded Math cross-attention; no fused fallback)")
         else:
             log.info("1536 cascade: query-chunked SDPA Math enabled for 1024 shape flow sampler (2 GiB score bound; full K/V)")
         attention.BACKEND = "sdpa"
+        backend = (SDPBackend.EFFICIENT_ATTENTION if stage == "512" and lr_efficient == "1"
+                   else SDPBackend.MATH)
         try:
             # Patch the exact global callable resolved by SparseMultiHeadAttention.forward.
             # Do not modify upstream files or intercept its internal imports.
             with patch.object(sparse_attention_modules, "sparse_scaled_dot_product_attention", math_attention), \
-                    sdpa_kernel(SDPBackend.MATH):
+                    sdpa_kernel(backend):
                 return original(model, *args, **kwargs)
         finally:
             attention.BACKEND, sparse_config.ATTN = previous
