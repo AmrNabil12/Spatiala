@@ -209,6 +209,62 @@ class LowResolutionSDPATests(unittest.TestCase):
         self.assertEqual([c.args[1].shape[-2] for c in calls.call_args_list], [4, 5])
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
+    def test_lr_efficient_bf16_scope_and_dtype(self):
+        from runpod import server
+        low, high, other = object(), object(), object()
+        packed = VarLenTensor.from_tensor_list([torch.randn(3, 3, 2, 8), torch.randn(4, 3, 2, 8)])
+        query = VarLenTensor.from_tensor_list([torch.randn(3, 2, 8), torch.randn(4, 2, 8)])
+        kv = torch.randn(2, 5, 2, 2, 8)
+        original = sparse_attention_modules.sparse_scaled_dot_product_attention
+        seen = []
+        def reference(q, k, v, q_lengths, kv_lengths):
+            self.assertEqual((q.dtype, k.dtype, v.dtype), (torch.bfloat16,) * 3)
+            seen.append((q_lengths, kv_lengths))
+            return _sdpa_math_varlen(q, k, v, q_lengths, kv_lengths)
+        def sample(model, fail=False):
+            fn = sparse_attention_modules.sparse_scaled_dot_product_attention
+            if model is not low:
+                self.assertIs(fn, original)
+                self.assertEqual((dense.BACKEND, sparse.ATTN), ("flash_attn", "flash_attn"))
+                return model
+            if fail:
+                raise RuntimeError("test failure")
+            return fn(packed), fn(query, kv), fn(query, kv[:, :, 0], kv[:, :, 1])
+        pipeline = SimpleNamespace(shape_slat_sampler=SimpleNamespace(sample=sample),
+            models={"shape_slat_flow_model_512": low, "shape_slat_flow_model_1024": high})
+        env = {"SPATIALA_1536_LR_SDPA_MATH": "0", "SPATIALA_1536_LR_SDPA_EFFICIENT_BF16": "1",
+               "SPATIALA_1536_HR_SDPA_MATH": "0", "SPATIALA_1536_HR_SDPA_HYBRID": "0"}
+        with patch.object(dense, "BACKEND", "flash_attn"), patch.object(sparse, "ATTN", "flash_attn"):
+            with patch.dict(os.environ, env):
+                with patch.object(server, "_sdpa_efficient_varlen", side_effect=reference):
+                    with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                        a, b, c = pipeline.shape_slat_sampler.sample(low)
+                        self.assertEqual(a.feats.dtype, packed.feats.dtype)
+                        self.assertEqual(b.feats.dtype, query.feats.dtype)
+                        self.assertEqual(a.layout, packed.layout)
+                        self.assertEqual(b.layout, query.layout)
+                        self.assertTrue(torch.equal(b.feats, c.feats))
+                        self.assertIs(pipeline.shape_slat_sampler.sample(high), high)
+                        self.assertIs(pipeline.shape_slat_sampler.sample(other), other)
+                        with self.assertRaisesRegex(RuntimeError, "test failure"):
+                            pipeline.shape_slat_sampler.sample(low, fail=True)
+                        self.assertIs(sparse_attention_modules.sparse_scaled_dot_product_attention, original)
+                        self.assertEqual(dense.BACKEND, "flash_attn")
+                    self.assertIs(pipeline.shape_slat_sampler.sample, sample)
+                    with low_resolution_shape_attention(pipeline, "1024_cascade"):
+                        self.assertIs(pipeline.shape_slat_sampler.sample(high), high)
+                with patch.object(server, "_sdpa_efficient_varlen", side_effect=RuntimeError("no kernel")):
+                    with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                        with self.assertRaisesRegex(RuntimeError, "no kernel"):
+                            pipeline.shape_slat_sampler.sample(low)
+                    self.assertIs(sparse_attention_modules.sparse_scaled_dot_product_attention, original)
+                    self.assertEqual(dense.BACKEND, "flash_attn")
+            with patch.dict(os.environ, {**env, "SPATIALA_1536_LR_SDPA_MATH": "1"}):
+                with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                    with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                        pass
+        self.assertEqual(seen, [([3, 4], [3, 4]), ([3, 4], [5, 5]), ([3, 4], [5, 5])])
+
     def test_large_matrix_guard(self):
         q = torch.empty(8192, 16, 1)
         with self.assertRaisesRegex(RuntimeError, "2 GiB guard"):
