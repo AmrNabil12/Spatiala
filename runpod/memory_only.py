@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import os
+import time
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
@@ -82,6 +83,76 @@ def patched_pipeline(source):
     compile(result, "trellis2_image_to_3d.py", "exec")
     return result
 
+
+
+# Performance experiments are independent of the accepted memory-only patch.
+PERF_IMPORT = "from .base import Pipeline\n"
+UNIQUE_ANCHOR = "            coords = quant_coords.unique(dim=0)\n"
+SAMPLE_ANCHOR = '            tqdm_desc="Sampling '
+
+def final_only_sampling_enabled():
+    return os.getenv("SPATIALA_FINAL_ONLY_SAMPLING", "0") == "1"
+
+def packed_unique(coords):
+    """Collision-free signed 15-bit lanes, sorted in the original row order."""
+    import torch
+    if (coords.ndim != 2 or coords.shape[1] != 4 or
+            coords.dtype not in (torch.int32, torch.int64) or coords.numel() == 0):
+        return coords.unique(dim=0)
+    low, high = torch.aminmax(coords)
+    if int(low.item()) < -16384 or int(high.item()) > 16383:
+        return coords.unique(dim=0)
+    key = coords[:, 0].to(torch.int64).clone().add_(16384)
+    for i in range(1, 4):
+        key.bitwise_left_shift_(15)
+        key.bitwise_or_(coords[:, i].to(torch.int64) + 16384)
+    keys = key.unique(sorted=True)
+    del key
+    out = torch.empty((keys.numel(), 4), dtype=coords.dtype, device=coords.device)
+    for i in range(3, -1, -1):
+        out[:, i] = (keys & 32767) - 16384
+        if i:
+            keys.bitwise_right_shift_(15)
+    return out
+
+def quantized_unique(coords):
+    import torch
+    mode = os.getenv("SPATIALA_PACKED_COORD_UNIQUE", "0")
+    if mode == "0":
+        return coords.unique(dim=0)
+    if mode not in ("1", "audit"):
+        raise ValueError("SPATIALA_PACKED_COORD_UNIQUE must be 0, 1 or audit")
+    if mode == "audit":
+        def sync():
+            if coords.is_cuda:
+                torch.cuda.synchronize(coords.device)
+        sync()
+        started = time.monotonic()
+        baseline = coords.unique(dim=0)
+        sync()
+        baseline_seconds = time.monotonic() - started
+        started = time.monotonic()
+        result = packed_unique(coords)
+        sync()
+        packed_seconds = time.monotonic() - started
+        if not torch.equal(baseline, result):
+            raise RuntimeError("Packed unique differs from baseline coordinates/order")
+        LOG.info("Packed coordinate audit: rows=%d unique=%d baseline=%.6fs packed=%.6fs exact=True",
+                 len(coords), len(result), baseline_seconds, packed_seconds)
+        return result
+    return packed_unique(coords)
+
+def patched_performance_pipeline(source):
+    if (source.count(PERF_IMPORT) != 1 or source.count(UNIQUE_ANCHOR) != 1
+            or source.count(SAMPLE_ANCHOR) != 5):
+        raise ValueError("Unexpected baseline performance patch anchors")
+    result = source.replace(PERF_IMPORT, PERF_IMPORT +
+        "from memory_only import quantized_unique, final_only_sampling_enabled\n", 1)
+    result = result.replace(UNIQUE_ANCHOR, "            coords = quantized_unique(quant_coords)\n", 1)
+    result = result.replace(SAMPLE_ANCHOR,
+        "            **({'retain_history': False} if final_only_sampling_enabled() else {}),\n" + SAMPLE_ANCHOR)
+    compile(result, "trellis2_image_to_3d.py", "exec")
+    return result
 
 
 # This is a private cache owned by the native backend. Its backward-only
@@ -210,5 +281,5 @@ if __name__ == "__main__":
     path = Path(sys.argv[1])
     decoder = Path(sys.argv[2])
     verify_native_contract()
-    path.write_text(patched_pipeline(path.read_text()))
+    path.write_text(patched_performance_pipeline(patched_pipeline(path.read_text())))
     decoder.write_text(patched_decoder(decoder.read_text()))

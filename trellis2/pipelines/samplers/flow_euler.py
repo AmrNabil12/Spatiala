@@ -90,6 +90,7 @@ class FlowEulerSampler(Sampler):
         rescale_t: float = 1.0,
         verbose: bool = True,
         tqdm_desc: str = "Sampling",
+        retain_history: bool = True,
         **kwargs
     ):
         """
@@ -120,8 +121,12 @@ class FlowEulerSampler(Sampler):
         for t, t_prev in tqdm(t_pairs, desc=tqdm_desc, disable=not verbose):
             out = self.sample_once(model, sample, t, t_prev, cond, **kwargs)
             sample = out.pred_x_prev
-            ret.pred_x_t.append(out.pred_x_prev)
-            ret.pred_x_0.append(out.pred_x_0)
+            if retain_history:
+                ret.pred_x_t.append(out.pred_x_prev)
+                ret.pred_x_0.append(out.pred_x_0)
+            else:
+                # Pipeline consumers read only .samples. Keep all Euler/CFG math.
+                del out
         ret.samples = sample
         return ret
 

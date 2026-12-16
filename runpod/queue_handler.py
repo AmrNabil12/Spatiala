@@ -126,7 +126,8 @@ class PerformanceTiming:
                 "SPATIALA_DUAL_GRID_ROI", "SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE",
                 "SPATIALA_VANILLA_EXPORT", "SPATIALA_GPU_TIER", "SPATIALA_REVISION",
                 "ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND",
-                "SPATIALA_1536_SPARSE_SDPA", "SPATIALA_1536_LR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_HYBRID", "SPATIALA_1536_LR_SDPA_EFFICIENT_BF16", "SPATIALA_REUSE_COND_RESIDENCY")
+                "SPATIALA_1536_SPARSE_SDPA", "SPATIALA_1536_LR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_HYBRID", "SPATIALA_1536_LR_SDPA_EFFICIENT_BF16", "SPATIALA_REUSE_COND_RESIDENCY",
+                "SPATIALA_PACKED_COORD_UNIQUE", "SPATIALA_FINAL_ONLY_SAMPLING")
         publish_json(directory / "performance-timing.json", {
             "marks": self.marks, "calls": self.calls, "sources": self.sources,
             "warnings": self.warnings, "gpu": getattr(engine, "gpu_name", None),
