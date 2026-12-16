@@ -1,6 +1,6 @@
 """Synchronous RunPod queue handler. No HTTP serving or artifact download in the GPU lifecycle."""
 import json
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager, ExitStack
 import os
 from pathlib import Path
 import threading
@@ -20,6 +20,94 @@ else:
     from job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
 
 
+class PerformanceTiming:
+    """Opt-in wall-clock observations; no CUDA synchronization, tensor copies or RNG calls."""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.marks = []
+        self.calls = {}
+        self.sources = {}
+        self.warnings = []
+        self.owner = threading.get_ident()
+        self.enabled = os.getenv("SPATIALA_PERF_TIMING") == "1"
+
+    def mark(self, name):
+        if self.enabled:
+            self.marks.append({"stage": name, "seconds_since_handler_entry": time.monotonic() - self.started})
+
+    @contextmanager
+    def span(self, name):
+        if not self.enabled:
+            yield
+            return
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            elapsed = time.monotonic() - started
+            row = self.calls.setdefault(name, {"calls": 0, "seconds": 0.0, "max_seconds": 0.0})
+            row["calls"] += 1
+            row["seconds"] += elapsed
+            row["max_seconds"] = max(row["max_seconds"], elapsed)
+
+    @contextmanager
+    def observe_export(self):
+        if not self.enabled:
+            yield
+            return
+        from functools import wraps
+        from unittest.mock import patch
+        import inspect
+        with ExitStack() as cleanup:
+            try:
+                from cumesh import CuMesh
+                from cumesh.xatlas import Atlas
+                for cls, names in (
+                    (CuMesh, ("uv_unwrap", "compute_charts", "read_atlas_charts",
+                              "read", "remove_degenerate_faces", "simplify",
+                              "fill_holes", "compute_vertex_normals")),
+                    (Atlas, ("add_mesh", "compute_charts", "pack_charts", "get_mesh")),
+                ):
+                    source = inspect.getsourcefile(cls)
+                    if source:
+                        self.sources[cls.__name__] = sha256_file(source)
+                    for name in names:
+                        original = getattr(cls, name, None)
+                        if not callable(original):
+                            self.warnings.append(cls.__name__ + "." + name + " unavailable")
+                            continue
+                        label = cls.__name__ + "." + name
+                        def wrap(fn, key):
+                            @wraps(fn)
+                            def observed(*args, **kwargs):
+                                if threading.get_ident() != self.owner:
+                                    return fn(*args, **kwargs)
+                                with self.span(key):
+                                    return fn(*args, **kwargs)
+                            return observed
+                        cleanup.enter_context(patch.object(cls, name, wrap(original, label)))
+            except Exception as error:
+                self.warnings.append("Export instrumentation incomplete: " + type(error).__name__)
+            yield
+
+    def save(self, directory, engine):
+        if not self.enabled:
+            return
+        self.mark("timing_report")
+        keys = ("SPATIALA_MEM_PROFILE", "SPATIALA_GEOMETRY_TRACE", "SPATIALA_GEOMETRY_DEPTH",
+                "SPATIALA_DUAL_GRID_ROI", "SPATIALA_MEMORY_ONLY", "SPATIALA_RELEASE_UPSAMPLE_CACHE",
+                "SPATIALA_VANILLA_EXPORT", "SPATIALA_GPU_TIER", "SPATIALA_REVISION",
+                "ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND")
+        publish_json(directory / "performance-timing.json", {
+            "marks": self.marks, "calls": self.calls, "sources": self.sources,
+            "warnings": self.warnings, "gpu": getattr(engine, "gpu_name", None),
+            "model_load_time_s": getattr(engine, "load_time_s", None),
+            "environment": {k: os.getenv(k) for k in keys},
+            "limitations": "Inclusive host wall times; nested calls overlap. Async CUDA work can be charged to later calls. No added CUDA synchronization. Model load time may belong to an earlier warm-worker job."
+        })
+
+
 class QueueWorker:
     def __init__(self, store=None, engine=None):
         self.store = store
@@ -27,6 +115,7 @@ class QueueWorker:
         self.lock = threading.Lock()
 
     def __call__(self, event):
+        timing = PerformanceTiming()
         body = event.get('input')
         if isinstance(body,dict) and 'diagnostic' in body:
             if __package__:
@@ -46,11 +135,15 @@ class QueueWorker:
             existing = store.completion(job_id, fp)
             if existing is not None:
                 return existing
-            store.headroom()
+            with timing.span('storage_headroom'):
+                store.headroom()
+            timing.mark('before_claim')
             with store.claim(job_id, fp, event.get('id')) as (attempt, directory):
+                timing.mark('claimed')
                 job = store.job(job_id)
                 monitor = None
                 def progress(stage):
+                    timing.mark(stage)
                     if monitor is not None:
                         monitor.mark(stage)
                     publish_json(job / 'status.json', {'schema_version': SCHEMA_VERSION,
@@ -78,14 +171,21 @@ class QueueWorker:
                             self.engine = Trellis2Engine()
                         engine = self.engine
                         if engine.status != 'ready':
-                            engine._load_worker()  # Synchronous: platform owns the whole execution.
+                            with timing.span('model_load'):
+                                engine._load_worker()  # Synchronous: platform owns the whole execution.
                         if engine.status != 'ready':
                             raise RuntimeError('Model initialization failed: ' + str(engine.error))
                         metadata = {}
-                        engine.generate_glb(image, params, directory / 'generation.tmp.glb',
-                                            on_stage=progress, profile_dir=directory,
-                                            on_metadata=metadata.update)
-                    artifact = store.publish_glb(job_id, attempt, directory / 'generation.tmp.glb')
+                        with timing.observe_export():
+                            with timing.span('generate_glb'):
+                                engine.generate_glb(image, params, directory / 'generation.tmp.glb',
+                                                    on_stage=progress, profile_dir=directory,
+                                                    on_metadata=metadata.update)
+                        timing.mark('generation_finished')
+                    timing.mark('monitor_finished')
+                    with timing.span('publish_glb'):
+                        artifact = store.publish_glb(job_id, attempt, directory / 'generation.tmp.glb')
+                    timing.save(directory, engine)
                     profiles = sorted(directory.glob('profile-*'))
                     result = {'schema_version': SCHEMA_VERSION, 'status': 'completed',
                         'job_id': job_id, 'attempt_id': attempt, 'request_fingerprint': fp,
