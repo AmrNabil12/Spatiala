@@ -318,6 +318,48 @@ def _sparse_sdpa_math(q, kv=None, v=None, *, chunk_queries=False, efficient_self
 
 
 @contextmanager
+def reuse_conditioning_residency(pipeline, pipeline_type):
+    """Avoid one redundant model round trip between the two adjacent encodes."""
+    if (os.getenv("SPATIALA_REUSE_COND_RESIDENCY", "0") != "1"
+            or pipeline_type != "1536_cascade" or not pipeline.low_vram):
+        yield
+        return
+    original = pipeline.get_cond
+    model = pipeline.image_cond_model
+    resident = False
+    calls = 0
+
+    def get_cond(image, resolution, *args, **kwargs):
+        nonlocal resident, calls
+        expected = (512, 1024)
+        if calls >= len(expected) or resolution != expected[calls]:
+            raise RuntimeError("Unexpected conditioning order; refusing residency optimization")
+        if not resident:
+            # Mark before transfer so recovery also covers a partially moved model.
+            resident = True
+            model.to(pipeline.device)
+        previous = pipeline.low_vram
+        pipeline.low_vram = False  # Only suppress the original get_cond's transfers.
+        try:
+            result = original(image, resolution, *args, **kwargs)
+        finally:
+            pipeline.low_vram = previous
+        calls += 1
+        if calls == 2:
+            model.cpu()
+            resident = False
+            log.info("1536 cascade: reused conditioning residency for 512/1024; model offloaded")
+        return result
+
+    try:
+        with patch.object(pipeline, "get_cond", get_cond):
+            yield
+    finally:
+        if resident:
+            model.cpu()
+
+
+@contextmanager
 def low_resolution_shape_attention(pipeline, pipeline_type):
     """Independent opt-in LR/HR SDPA diagnostics for 1536 cascade shape samplers."""
     from functools import partial
@@ -588,7 +630,8 @@ class Trellis2Engine:
             with session as probe:
                 try:
                     with sparse_structure_attention(self._pipeline, params.pipeline_type, enabled=use_sparse_sdpa), \
-                            low_resolution_shape_attention(self._pipeline, params.pipeline_type):
+                            low_resolution_shape_attention(self._pipeline, params.pipeline_type), \
+                            reuse_conditioning_residency(self._pipeline, params.pipeline_type):
                         output = self._run_once(image, params, out_path, params.pipeline_type, update, probe,
                                                 **({'on_metadata': on_metadata} if on_metadata else {}))
                     self._release_vram()
