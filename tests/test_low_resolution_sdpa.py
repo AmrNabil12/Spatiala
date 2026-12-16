@@ -1,0 +1,82 @@
+"""CPU-only regression checks for the opt-in 1536 low-resolution SDPA Math."""
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.functional import scaled_dot_product_attention
+
+from runpod.server import low_resolution_shape_attention
+from trellis2.modules.attention import config as dense
+from trellis2.modules.sparse import config as sparse
+from trellis2.modules.sparse.attention.full_attn import _sdpa_math_varlen, sparse_scaled_dot_product_attention
+from trellis2.modules.sparse import VarLenTensor
+
+
+class LowResolutionSDPATests(unittest.TestCase):
+    def test_varlen_attention_matches_separate_math_calls(self):
+        torch.manual_seed(42)
+        q = torch.randn(7, 2, 8)
+        k = torch.randn(9, 2, 8)
+        v = torch.randn(9, 2, 4)
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = torch.cat([
+                scaled_dot_product_attention(q[:3].transpose(0, 1)[None], k[:4].transpose(0, 1)[None], v[:4].transpose(0, 1)[None])[0].transpose(0, 1),
+                scaled_dot_product_attention(q[3:].transpose(0, 1)[None], k[4:].transpose(0, 1)[None], v[4:].transpose(0, 1)[None])[0].transpose(0, 1),
+            ])
+        self.assertTrue(torch.equal(_sdpa_math_varlen(q, k, v, [3, 4], [4, 5]), expected))
+
+    def test_packed_self_and_cross_attention(self):
+        torch.manual_seed(7)
+        packed = VarLenTensor.from_tensor_list([torch.randn(3, 3, 2, 8), torch.randn(4, 3, 2, 8)])
+        qkv = packed.feats
+        q, k, v = qkv.unbind(1)
+        with patch.object(sparse, "ATTN", "sdpa_math"):
+            result = sparse_scaled_dot_product_attention(packed)
+            self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, k, v, [3, 4], [3, 4])))
+            query = VarLenTensor.from_tensor_list([q[:3], q[3:]])
+            kv = torch.randn(2, 5, 2, 2, 8)
+            keys, values = kv.reshape(10, 2, 2, 8).unbind(1)
+            result = sparse_scaled_dot_product_attention(query, kv)
+            self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, keys, values, [3, 4], [5, 5])))
+
+    def test_scope_and_restoration(self):
+        low, high = object(), object()
+        calls = []
+        def sample(model, *args, **kwargs):
+            calls.append((model, dense.BACKEND, sparse.ATTN))
+            if kwargs.get("fail"):
+                raise RuntimeError("failure")
+            return model
+        sampler = SimpleNamespace(sample=sample)
+        pipeline = SimpleNamespace(shape_slat_sampler=sampler, models={"shape_slat_flow_model_512": low})
+        with patch.object(dense, "BACKEND", "flash_attn"), patch.object(sparse, "ATTN", "flash_attn"):
+            with patch.dict(os.environ, {"SPATIALA_1536_LR_SDPA_MATH": "1"}):
+                with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                    self.assertIs(sampler.sample(low), low)
+                    self.assertIs(sampler.sample(high), high)
+                    with self.assertRaisesRegex(RuntimeError, "failure"):
+                        sampler.sample(low, fail=True)
+                    self.assertEqual((dense.BACKEND, sparse.ATTN), ("flash_attn", "flash_attn"))
+                self.assertIs(sampler.sample, sample)
+                with low_resolution_shape_attention(pipeline, "1024_cascade"):
+                    sampler.sample(low)
+            with patch.dict(os.environ, {"SPATIALA_1536_LR_SDPA_MATH": "0"}):
+                with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                    sampler.sample(low)
+        self.assertEqual(calls, [
+            (low, "sdpa", "sdpa_math"), (high, "flash_attn", "flash_attn"),
+            (low, "sdpa", "sdpa_math"), (low, "flash_attn", "flash_attn"),
+            (low, "flash_attn", "flash_attn"),
+        ])
+
+    def test_large_matrix_guard(self):
+        q = torch.empty(8192, 16, 1)
+        with self.assertRaisesRegex(RuntimeError, "2 GiB guard"):
+            _sdpa_math_varlen(q, q, q, [8192], [8192])
+
+
+if __name__ == "__main__":
+    unittest.main()
