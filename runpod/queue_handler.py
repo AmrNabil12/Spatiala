@@ -7,6 +7,7 @@ import threading
 import time
 
 if __package__:
+    from .texture_noise_probe import texture_noise_probe
     from .material_trace import material_trace
     from .stage_geometry import stage_geometry
     from .device_memory import DeviceMemory
@@ -15,6 +16,7 @@ if __package__:
     from .server import GenerationParams, Trellis2Engine, _decode_uploaded_image
     from pipeline.job_protocol import SCHEMA_VERSION, fingerprint, identifier, sha256_file
 else:
+    from texture_noise_probe import texture_noise_probe
     from material_trace import material_trace
     from stage_geometry import stage_geometry
     from device_memory import DeviceMemory
@@ -131,7 +133,7 @@ class PerformanceTiming:
                 "SPATIALA_VANILLA_EXPORT", "SPATIALA_GPU_TIER", "SPATIALA_REVISION",
                 "ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND",
                 "SPATIALA_1536_SPARSE_SDPA", "SPATIALA_1536_LR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_HYBRID", "SPATIALA_1536_LR_SDPA_EFFICIENT_BF16", "SPATIALA_REUSE_COND_RESIDENCY",
-                "SPATIALA_PACKED_COORD_UNIQUE", "SPATIALA_FINAL_ONLY_SAMPLING", "SPATIALA_STAGE_GEOMETRY", "SPATIALA_MATERIAL_TRACE")
+                "SPATIALA_PACKED_COORD_UNIQUE", "SPATIALA_FINAL_ONLY_SAMPLING", "SPATIALA_STAGE_GEOMETRY", "SPATIALA_MATERIAL_TRACE", "SPATIALA_TEXTURE_NOISE_SEED")
         publish_json(directory / "performance-timing.json", {
             "marks": self.marks, "calls": self.calls, "sources": self.sources,
             "warnings": self.warnings, "gpu": getattr(engine, "gpu_name", None),
@@ -209,7 +211,7 @@ class QueueWorker:
                         if engine.status != 'ready':
                             raise RuntimeError('Model initialization failed: ' + str(engine.error))
                         metadata = {}
-                        with timing.observe_export(), timing.observe_pipeline(engine), stage_geometry(directory, params), material_trace(directory, params):
+                        with timing.observe_export(), timing.observe_pipeline(engine), stage_geometry(directory, params), material_trace(directory, params), texture_noise_probe(directory, engine, params):
                             with timing.span('generate_glb'):
                                 engine.generate_glb(image, params, directory / 'generation.tmp.glb',
                                                     on_stage=progress, profile_dir=directory,

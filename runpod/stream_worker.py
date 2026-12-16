@@ -27,7 +27,7 @@ else:
 LOG = logging.getLogger(__name__)
 
 def collect_reports(directory, attempt_dir):
-    paths = [attempt_dir / n for n in ("device-memory.json", "performance-timing.json")]
+    paths = [attempt_dir / n for n in ("device-memory.json", "performance-timing.json", "texture-noise-report.json")]
     paths = [p for p in paths if p.is_file()]
     # Bound extra diagnostic traffic. Keep the regular reports separate.
     allowed = {"events.jsonl", "nvidia-smi-before.txt", "nvidia-smi-oom.txt",

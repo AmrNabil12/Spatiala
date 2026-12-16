@@ -1,0 +1,65 @@
+"""Diagnostic-only texture-noise substitution; original shape path is unchanged."""
+from contextlib import contextmanager
+from functools import wraps
+import json
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+if __package__:
+    from .geometry_fingerprint import fingerprint_value
+else:
+    from geometry_fingerprint import fingerprint_value
+
+def replacement_noise(noise, seed):
+    import torch
+    # Upstream creates its noise on CPU and transfers to the pipeline device.
+    # A private CPU generator leaves the default RNG stream untouched.
+    features = torch.randn(tuple(noise.feats.shape), dtype=noise.feats.dtype,
+                           device="cpu", generator=torch.Generator(device="cpu").manual_seed(seed))
+    return noise.replace(feats=features.to(noise.feats.device))
+
+@contextmanager
+def texture_noise_probe(directory, engine, params):
+    setting = os.getenv("SPATIALA_TEXTURE_NOISE_SEED")
+    if setting is None or setting == "":
+        yield
+        return
+    if params.pipeline_type != "1536_cascade":
+        raise ValueError("Texture noise diagnostic requires 1536_cascade")
+    seed = None if setting == "original" else int(setting)
+    if seed is not None and not 0 <= seed < 2**63:
+        raise ValueError("Texture noise seed must be original or a nonnegative signed 64-bit integer")
+    pipeline = engine._pipeline
+    sampler = pipeline.tex_slat_sampler
+    original = sampler.sample
+    report = {"complete": False, "texture_noise_seed": setting, "global_seed": params.seed,
+              "revision": os.getenv("SPATIALA_REVISION"), "calls": 0}
+    path = Path(directory) / "texture-noise-report.json"
+    def save():
+        path.write_text(json.dumps(report, indent=2))
+    @wraps(original)
+    def sample(model, noise, *args, **kwargs):
+        report["calls"] += 1
+        if report["calls"] != 1 or "concat_cond" not in kwargs:
+            raise RuntimeError("Unexpected texture sampler invocation")
+        report["original_noise"] = fingerprint_value(noise)
+        report["shape_condition"] = fingerprint_value(kwargs["concat_cond"])
+        report["image_condition"] = {k: fingerprint_value(kwargs[k]) for k in ("cond", "neg_cond") if k in kwargs}
+        if seed is not None:
+            noise = replacement_noise(noise, seed)
+        report["effective_noise"] = fingerprint_value(noise)
+        if report["original_noise"]["coords"] != report["effective_noise"]["coords"]:
+            raise RuntimeError("Texture noise substitution changed sparse coordinates")
+        save()
+        result = original(model, noise, *args, **kwargs)
+        report["sampled_texture_latent"] = fingerprint_value(result.samples)
+        report["complete"] = True
+        save()
+        return result
+    save()
+    try:
+        with patch.object(sampler, "sample", sample):
+            yield
+    finally:
+        save()
