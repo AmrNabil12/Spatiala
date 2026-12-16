@@ -22,9 +22,9 @@ DRIVE_FULL_SCOPE = "https://www.googleapis.com/auth/drive"
 CHUNK_SIZE = 8 * 1024**2
 DOWNLOAD_CHUNK_SIZE = 1024**2
 DOWNLOAD_SOCKET_TIMEOUT = 30
-PARALLEL_MIN_BYTES = 8 * 1024**2
-DEFAULT_DOWNLOAD_WORKERS = 5
-MAX_DOWNLOAD_WORKERS = 10
+PARALLEL_MIN_BYTES = 4 * 1024**2
+DEFAULT_DOWNLOAD_WORKERS = 20
+MAX_DOWNLOAD_WORKERS = 20
 LOG = logging.getLogger(__name__)
 ID = re.compile(r"[A-Za-z0-9_-]{10,150}")
 FIELDS = "id,name,size,sha256Checksum,md5Checksum,parents,trashed"
@@ -110,14 +110,18 @@ def open_download_session():
     return AuthorizedSession(drive_credentials(), refresh_timeout=DOWNLOAD_SOCKET_TIMEOUT,
                              max_refresh_attempts=1)
 
-def download_ranges(fid, partial, total, workers):
-    """Stream disjoint ranges into a private temporary file; retry at the written offset."""
-    fid = valid_id(fid)
+def download_spans(total, workers):
     if total <= 0 or not 1 <= workers <= MAX_DOWNLOAD_WORKERS:
         raise ValueError("Invalid range download parameters")
     workers = min(workers, max(1, total // PARALLEL_MIN_BYTES))
-    spans = [(total * i // workers, total * (i + 1) // workers - 1)
-             for i in range(workers)]
+    return [(total * i // workers, total * (i + 1) // workers - 1)
+            for i in range(workers)]
+
+def download_ranges(fid, partial, total, workers):
+    """Stream disjoint ranges into a private temporary file; retry at the written offset."""
+    fid = valid_id(fid)
+    spans = download_spans(total, workers)
+    workers = len(spans)
     partial = Path(partial)
     with partial.open("wb") as f:
         f.truncate(total)
