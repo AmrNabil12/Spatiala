@@ -13,7 +13,7 @@ if [[ -n "${PUBLIC_KEY:-}" ]] && [[ -x /usr/sbin/sshd ]]; then
     /usr/sbin/sshd || echo "Warning: failed to start sshd" >&2
 fi
 
-# Queue output must survive worker shutdown; never fall back to container storage.
+# Queue transport is explicit: durable S3 by default, experimental stream on opt-in.
 if [[ "${SPATIALA_WORKER_MODE:-queue}" != queue ]]; then
     echo "Only queue execution is supported by this image" >&2
     exit 1

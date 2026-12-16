@@ -56,5 +56,32 @@ class StreamTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 GlobalWeights(root / "bad", remote).hydrate()
 
+    def test_probe_worker_and_client(self):
+        from types import SimpleNamespace
+        from runpod.stream_worker import StreamWorker
+        from pipeline.stream_client import StreamClient
+        from pipeline.runpod_queue_client import save_receipt
+        from pipeline.stream_protocol import TRANSPORT
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = uuid.uuid4().hex
+            settings = SimpleNamespace(endpoint_id="testendpoint", timeout_seconds=10,
+                                       poll_interval=.05, api_key="test-only")
+            c = StreamClient(settings)
+            receipt = root / "job-receipt.json"
+            save_receipt(receipt, {"schema_version": 1, "client_job_id": job,
+                "probe_mib": 2, "transport": TRANSPORT, "endpoint_id": settings.endpoint_id,
+                "queue_id": "testqueue", "state": "IN_QUEUE"})
+            with patch.dict(os.environ, {"SPATIALA_STREAM_WORKDIR": str(root)}):
+                chunks = list(StreamWorker()({"input": {"transport": TRANSPORT,
+                                    "client_job_id": job, "probe_mib": 2}}))
+            responses = [{"status": "IN_PROGRESS", "stream": [{"output": f}]} for f in chunks]
+            with patch.object(c, "_api", side_effect=responses) as api:
+                result = c.download(receipt, root / "transport-test.bin")
+            self.assertEqual(result["state"], "LOCAL_VERIFIED")
+            self.assertEqual((root / "transport-test.bin").stat().st_size, 2 * 1024**2)
+            self.assertEqual(api.call_count, len(chunks))
+            self.assertFalse((root / ".stream-parts").exists())
+
 if __name__ == "__main__":
     unittest.main()
