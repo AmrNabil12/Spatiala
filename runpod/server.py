@@ -180,6 +180,43 @@ def sparse_structure_attention(pipeline, pipeline_type, *, enabled=True):
         yield
 
 
+@contextmanager
+def low_resolution_shape_attention(pipeline, pipeline_type):
+    """Opt-in SDPA Math for the 512 shape sampler of the 1536 cascade only."""
+    setting = os.getenv("SPATIALA_1536_LR_SDPA_MATH", "0")
+    if setting not in ("0", "1"):
+        raise ValueError("SPATIALA_1536_LR_SDPA_MATH must be 0 or 1")
+    if setting == "0" or pipeline_type != "1536_cascade":
+        yield
+        return
+    sampler = pipeline.shape_slat_sampler
+    low_model = pipeline.models["shape_slat_flow_model_512"]
+    original = sampler.sample
+
+    def sample(model, *args, **kwargs):
+        if model is not low_model:
+            return original(model, *args, **kwargs)
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+        from trellis2.modules.attention import config as attention
+        from trellis2.modules.sparse import config as sparse_config
+
+        previous = attention.BACKEND, sparse_config.ATTN
+        if previous != ("flash_attn", "flash_attn"):
+            raise RuntimeError("LR SDPA Math requires original dense/sparse FlashAttention settings")
+        log.info("1536 cascade: SDPA Math enabled only for 512 shape flow sampler")
+        attention.BACKEND = "sdpa"
+        sparse_config.ATTN = "sdpa_math"
+        try:
+            with sdpa_kernel(SDPBackend.MATH):
+                return original(model, *args, **kwargs)
+        finally:
+            attention.BACKEND, sparse_config.ATTN = previous
+            log.info("1536 cascade: 512 shape sampler finished; dense/sparse FlashAttention restored")
+
+    with patch.object(sampler, "sample", sample):
+        yield
+
+
 class Trellis2Engine:
     """Load the upstream model and serialize inference on one CUDA worker."""
 
@@ -380,7 +417,8 @@ class Trellis2Engine:
                 session = profile_job(self, parent, params, _is_oom_like, honor_env=profile_dir is None)
             with session as probe:
                 try:
-                    with sparse_structure_attention(self._pipeline, params.pipeline_type, enabled=use_sparse_sdpa):
+                    with sparse_structure_attention(self._pipeline, params.pipeline_type, enabled=use_sparse_sdpa), \
+                            low_resolution_shape_attention(self._pipeline, params.pipeline_type):
                         output = self._run_once(image, params, out_path, params.pipeline_type, update, probe,
                                                 **({'on_metadata': on_metadata} if on_metadata else {}))
                     self._release_vram()
