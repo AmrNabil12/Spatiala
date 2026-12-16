@@ -1,6 +1,9 @@
 """Recover covered UV samples that have no sparse material interpolation support."""
 import torch
 
+# Diagnostic observer installed only for one serialized queue job.
+_DIAGNOSTIC = None
+
 
 def _nearest_local(queries, lookup, radius=4):
     """Return the nearest occupied voxel center within radius, or -1 on a miss."""
@@ -72,6 +75,9 @@ def sample_surface_material(features, coords, grid_size, projected, surface):
     values = kernels.triton.indice_weighed_sum_fwd(features, indices.reshape(-1, 8), weights)
     missing = weights.sum(-1) == 0
     del indices, weights, batch_coords
+    observer = _DIAGNOSTIC
+    if observer is not None:
+        observer.initial(projected, surface, finite, missing, values)
 
     def lookup(xyz):
         flat = xyz.reshape(-1, 3)
@@ -86,6 +92,8 @@ def sample_surface_material(features, coords, grid_size, projected, surface):
         recovered, supported = _retry_surface(surface[missing], features, lookup)
         values[missing_rows[supported]] = recovered[supported].to(values.dtype)
         display_interpolated = int(supported.sum())
+        if observer is not None:
+            observer.recovered(missing_rows[supported], 1)
         remaining_rows = missing_rows[~supported]
         if len(remaining_rows):
             rows = _nearest_local(points[remaining_rows], lookup)
@@ -112,8 +120,18 @@ def sample_surface_material(features, coords, grid_size, projected, surface):
                       f"(covered_row, anchor_0_projected_1_surface, anchors_xyz, donor_xyz, distance)={examples}",
                       flush=True)
             values[remaining_rows] = features[rows.long()].to(values.dtype)
+            if observer is not None:
+                observer.recovered(remaining_rows, 2, donors=rows, far=far)
     if not torch.isfinite(values).all():
         raise ValueError("Nonfinite decoded material reached the bake; inspect texture decoder output")
+    if observer is not None:
+        observer.final(values)
+        # Read-only counterfactual using the existing surface-retry interpolation.
+        # Chunked to keep the extra temporary workspace small; never feeds the bake.
+        for start in range(0, len(surface), 8192):
+            direct, supported = _retry_surface(surface[start:start+8192], features, lookup)
+            observer.direct(start, direct, supported)
+            del direct, supported
     quantized_zero = (values < 1 / 255).all(dim=1)
     print(f"Material support: covered={len(values)} invalid_projection={int((~finite).sum())} "
           f"unsupported={misses} display_interpolated={display_interpolated} nearest_voxel={misses - display_interpolated} unresolved=0 "

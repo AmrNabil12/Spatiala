@@ -35,8 +35,10 @@ def collect_reports(directory, attempt_dir):
     candidates = sorted(p for p in attempt_dir.glob("profile-*/*") if p.is_file() and p.name in allowed)
     stage_files = sorted(p for p in (attempt_dir / "geometry-depth").glob("*") if p.is_file()
                          and p.suffix in (".json", ".png", ".npz"))
+    material_files = sorted(p for p in (attempt_dir / "material-trace").glob("*") if p.is_file()
+                            and p.suffix in (".json", ".npz"))
     omitted = []
-    if candidates or stage_files:
+    if candidates or stage_files or material_files:
         archive = directory / "diagnostics.zip"
         used = 0
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as z:
@@ -54,6 +56,13 @@ def collect_reports(directory, attempt_dir):
                     continue
                 z.write(p, p.relative_to(attempt_dir).as_posix())
                 stage_bytes += p.stat().st_size
+            material_bytes = 0
+            for p in material_files:
+                if material_bytes + p.stat().st_size > 384 * 1024**2:
+                    omitted.append(str(p.relative_to(attempt_dir)))
+                    continue
+                z.write(p, p.relative_to(attempt_dir).as_posix())
+                material_bytes += p.stat().st_size
         paths.append(archive)
     return paths, omitted
 

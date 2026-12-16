@@ -98,6 +98,7 @@ jobs:
               "runpod/queue_handler.py", "runpod/global_weights.py", "runpod/stream_worker.py",
               "tests/test_stream_transport.py", "tests/test_drive_transport.py",
               "runpod/stage_geometry.py", "tests/test_stage_geometry.py",
+              "runpod/material_trace.py", "runpod/material_support.py", "tests/test_material_trace.py",
               "tests/test_gpu_performance_next.py", "tests/test_perf_overlay.py",
           }
           changed = set(sys.stdin.read().splitlines())
