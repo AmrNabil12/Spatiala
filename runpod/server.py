@@ -180,6 +180,73 @@ def sparse_structure_attention(pipeline, pipeline_type, *, enabled=True):
         yield
 
 
+# Diagnostic-only math SDPA. Keep each original variable-length sequence
+# independent; do not pad, truncate, window, or mix samples.
+def _sdpa_math_varlen(q, k, v, q_seqlen, kv_seqlen):
+    import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.nn.functional import scaled_dot_product_attention
+
+    if len(q_seqlen) != len(kv_seqlen) or not q_seqlen:
+        raise ValueError("SDPA Math requires matching nonempty sequence layouts")
+    if sum(q_seqlen) != q.shape[0] or sum(kv_seqlen) != k.shape[0] or k.shape[0] != v.shape[0]:
+        raise ValueError("SDPA Math sequence layout does not cover Q/K/V")
+    # A single FP32 score matrix is not the whole SDPA workspace. Refuse
+    # unexpectedly large attention calls; the existing GPU allocator cap
+    # and device monitor remain active for all allocations.
+    score_limit = 2 * 1024**3
+    element_bytes = max(4, q.element_size(), k.element_size(), v.element_size())
+    for q_len, kv_len in zip(q_seqlen, kv_seqlen):
+        if min(q_len, kv_len) <= 0:
+            raise ValueError("SDPA Math diagnostic requires positive sequence lengths")
+        if q.shape[1] * q_len * kv_len * element_bytes > score_limit:
+            raise RuntimeError("SDPA Math diagnostic score matrix exceeds 2 GiB guard")
+    result = []
+    q_start = kv_start = 0
+    with sdpa_kernel(SDPBackend.MATH):
+        for q_len, kv_len in zip(q_seqlen, kv_seqlen):
+            q_part = q[q_start:q_start + q_len].transpose(0, 1).unsqueeze(0)
+            k_part = k[kv_start:kv_start + kv_len].transpose(0, 1).unsqueeze(0)
+            v_part = v[kv_start:kv_start + kv_len].transpose(0, 1).unsqueeze(0)
+            out = scaled_dot_product_attention(q_part, k_part, v_part, dropout_p=0.0, is_causal=False)
+            result.append(out.squeeze(0).transpose(0, 1))
+            q_start += q_len
+            kv_start += kv_len
+    return result[0] if len(result) == 1 else torch.cat(result, dim=0)
+
+
+def _sdpa_sequence_lengths(cumulative):
+    offsets = cumulative.tolist()
+    if len(offsets) < 2 or offsets[0] != 0:
+        raise ValueError("Invalid cumulative sequence lengths")
+    return [b - a for a, b in zip(offsets, offsets[1:])]
+
+
+class _SparseMathAttention:
+    """Scoped adapter for the upstream full-attention module's three calls.
+
+    The original upstream dispatcher and tensor/coordinate handling remain
+    unchanged. These methods intentionally accept only its current signatures.
+    No native FlashAttention computation is executed through this adapter.
+    """
+    @staticmethod
+    def flash_attn_varlen_qkvpacked_func(qkv, cu_seqlens, max_seqlen):
+        q, k, v = qkv.unbind(dim=1)
+        lengths = _sdpa_sequence_lengths(cu_seqlens)
+        return _sdpa_math_varlen(q, k, v, lengths, lengths)
+
+    @staticmethod
+    def flash_attn_varlen_kvpacked_func(q, kv, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv):
+        k, v = kv.unbind(dim=1)
+        return _SparseMathAttention.flash_attn_varlen_func(
+            q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv)
+
+    @staticmethod
+    def flash_attn_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_kv, max_seqlen_q, max_seqlen_kv):
+        return _sdpa_math_varlen(q, k, v, _sdpa_sequence_lengths(cu_seqlens_q),
+                                 _sdpa_sequence_lengths(cu_seqlens_kv))
+
+
 @contextmanager
 def low_resolution_shape_attention(pipeline, pipeline_type):
     """Opt-in SDPA Math for the 512 shape sampler of the 1536 cascade only."""
@@ -199,15 +266,18 @@ def low_resolution_shape_attention(pipeline, pipeline_type):
         from torch.nn.attention import SDPBackend, sdpa_kernel
         from trellis2.modules.attention import config as attention
         from trellis2.modules.sparse import config as sparse_config
+        from trellis2.modules.sparse.attention import full_attn
 
         previous = attention.BACKEND, sparse_config.ATTN
         if previous != ("flash_attn", "flash_attn"):
             raise RuntimeError("LR SDPA Math requires original dense/sparse FlashAttention settings")
         log.info("1536 cascade: SDPA Math enabled only for 512 shape flow sampler")
         attention.BACKEND = "sdpa"
-        sparse_config.ATTN = "sdpa_math"
         try:
-            with sdpa_kernel(SDPBackend.MATH):
+            # Override only the full-attention module's lazy backend binding.
+            # Keep Microsoft's source and global sparse configuration intact.
+            with patch.object(full_attn, "flash_attn", _SparseMathAttention, create=True), \
+                    sdpa_kernel(SDPBackend.MATH):
                 return original(model, *args, **kwargs)
         finally:
             attention.BACKEND, sparse_config.ATTN = previous
