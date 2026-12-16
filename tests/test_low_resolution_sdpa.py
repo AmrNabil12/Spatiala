@@ -8,11 +8,10 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.functional import scaled_dot_product_attention
 
-from runpod.server import low_resolution_shape_attention, _sdpa_math_varlen, _SparseMathAttention
+from runpod.server import low_resolution_shape_attention, _sdpa_math_varlen, _sparse_sdpa_math
 from trellis2.modules.attention import config as dense
 from trellis2.modules.sparse import config as sparse
-from trellis2.modules.sparse.attention import full_attn
-from trellis2.modules.sparse.attention.full_attn import sparse_scaled_dot_product_attention
+from trellis2.modules.sparse.attention import modules as sparse_attention_modules
 from trellis2.modules.sparse import VarLenTensor
 
 
@@ -34,22 +33,44 @@ class LowResolutionSDPATests(unittest.TestCase):
         packed = VarLenTensor.from_tensor_list([torch.randn(3, 3, 2, 8), torch.randn(4, 3, 2, 8)])
         qkv = packed.feats
         q, k, v = qkv.unbind(1)
-        with patch.object(sparse, "ATTN", "flash_attn"), patch.object(full_attn, "flash_attn", _SparseMathAttention, create=True):
-            result = sparse_scaled_dot_product_attention(packed)
+        with patch.object(sparse_attention_modules, "sparse_scaled_dot_product_attention", _sparse_sdpa_math):
+            result = sparse_attention_modules.sparse_scaled_dot_product_attention(packed)
             self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, k, v, [3, 4], [3, 4])))
             query = VarLenTensor.from_tensor_list([q[:3], q[3:]])
             kv = torch.randn(2, 5, 2, 2, 8)
             keys, values = kv.reshape(10, 2, 2, 8).unbind(1)
-            result = sparse_scaled_dot_product_attention(query, kv)
+            result = sparse_attention_modules.sparse_scaled_dot_product_attention(query, kv)
             self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, keys, values, [3, 4], [5, 5])))
-            result = sparse_scaled_dot_product_attention(query, kv[:, :, 0], kv[:, :, 1])
+            result = sparse_attention_modules.sparse_scaled_dot_product_attention(query, kv[:, :, 0], kv[:, :, 1])
             self.assertTrue(torch.equal(result.feats, _sdpa_math_varlen(q, keys, values, [3, 4], [5, 5])))
+
+    def test_real_model_call_site(self):
+        torch.manual_seed(17)
+        x = VarLenTensor.from_tensor_list([torch.randn(3, 16), torch.randn(4, 16)])
+        cond = torch.randn(2, 5, 16)
+        self_attn = sparse_attention_modules.SparseMultiHeadAttention(16, 2)
+        cross_attn = sparse_attention_modules.SparseMultiHeadAttention(16, 2, type="cross", qk_rms_norm=True)
+        class Sampler:
+            def sample(self, model):
+                return self_attn(x), cross_attn(x, cond)
+        low = object()
+        pipeline = SimpleNamespace(shape_slat_sampler=Sampler(), models={"shape_slat_flow_model_512": low})
+        original = sparse_attention_modules.sparse_scaled_dot_product_attention
+        with patch.object(dense, "BACKEND", "flash_attn"), patch.object(sparse, "ATTN", "flash_attn"):
+            with patch.dict(os.environ, {"SPATIALA_1536_LR_SDPA_MATH": "1"}):
+                with low_resolution_shape_attention(pipeline, "1536_cascade"):
+                    outputs = pipeline.shape_slat_sampler.sample(low)
+                    for output in outputs:
+                        self.assertEqual(output.feats.shape, x.feats.shape)
+                        self.assertEqual(output.layout, x.layout)
+                        self.assertTrue(torch.isfinite(output.feats).all())
+        self.assertIs(sparse_attention_modules.sparse_scaled_dot_product_attention, original)
 
     def test_scope_and_restoration(self):
         low, high = object(), object()
         calls = []
         def sample(model, *args, **kwargs):
-            calls.append((model, dense.BACKEND, sparse.ATTN, getattr(full_attn, "flash_attn", None) is _SparseMathAttention))
+            calls.append((model, dense.BACKEND, sparse.ATTN, sparse_attention_modules.sparse_scaled_dot_product_attention is _sparse_sdpa_math))
             if kwargs.get("fail"):
                 raise RuntimeError("failure")
             return model
