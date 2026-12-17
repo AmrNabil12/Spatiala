@@ -35,6 +35,7 @@ def main():
                 rows.append(row)
             assert not stats["entries"]
         assert rows[1]["hits"]>rows[0]["hits"]
+        os.environ["SPATIALA_KV_UNIQUE_STORAGE"]="1"
         # Check views with much larger underlying storage and invalidation by version.
         with m.sampling_cache(1024) as stats:
             large=torch.zeros(4096)
