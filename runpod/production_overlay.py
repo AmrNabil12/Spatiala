@@ -31,10 +31,12 @@ def enabled(pipeline_type):
 def texture_patch(s):
     a='    setting = os.getenv("SPATIALA_TEXTURE_NOISE_SEED")'
     b=a+'''
-    # Preserve the accepted P41 texture seed without a worker-wide override
-    # that would reject 512/1024/1024_cascade requests.
+    # Production follows upstream's continuing global RNG for every pipeline.
+    # Bypass the diagnostic wrapper, including noise replacement and fingerprints.
+    # Explicit diagnostic behavior remains available outside production.
     if os.getenv("SPATIALA_PRODUCTION_DEFAULTS")=="1":
-        setting = "43" if params.pipeline_type=="1536_cascade" else None'''
+        yield
+        return'''
     s=one(s,a,b)
     compile(s,"texture_noise_probe.py","exec");return s
 def run():

@@ -47,19 +47,39 @@ def main():
     start=o.start_patch(patch_start(start))
     with tempfile.NamedTemporaryFile(mode="w",suffix=".sh") as f:
         f.write(start);f.flush();subprocess.run(["bash","-n",f.name],check=True)
-    # Run the actual texture context with a fake sampler; no GPU or weights.
-    from unittest.mock import MagicMock
+    # Verify no production sampler wrapping, report or extra RNG draws,
+    # even if a stale texture seed was supplied.
+    import torch
     tex=types.ModuleType("prod_texture")
-    fake=types.ModuleType("geometry_fingerprint");fake.fingerprint_value=lambda x:None
+    fake=types.ModuleType("geometry_fingerprint")
+    def unexpected(*args,**kwargs):
+        raise AssertionError("production must not fingerprint texture tensors")
+    fake.fingerprint_value=unexpected
     with patch.dict(sys.modules,{"geometry_fingerprint":fake}):
         exec(o.texture_patch((ROOT/"runpod/texture_noise_probe.py").read_text()),tex.__dict__)
-    engine=MagicMock()
-    with tempfile.TemporaryDirectory() as tmp,patch.dict(os.environ,{"SPATIALA_PRODUCTION_DEFAULTS":"1","SPATIALA_TEXTURE_ATTN_MODE":"native"},clear=True):
-        for kind in ("512","1024","1024_cascade"):
-            with tex.texture_noise_probe(tmp,engine,types.SimpleNamespace(pipeline_type=kind,seed=42)):pass
-            assert not list(Path(tmp).iterdir())
-        with tex.texture_noise_probe(tmp,engine,types.SimpleNamespace(pipeline_type="1536_cascade",seed=42)):pass
-        report=json.loads((Path(tmp)/"texture-noise-report.json").read_text())
-        assert report["texture_noise_seed"]=="43"
-    print("PRODUCTION_DEFAULTS "+json.dumps({"stage_scopes":checks,"P41_P42_profiles_exact":True,"tier_routing":True,"texture_seed_scope":True,"native_selection":True,"environment_restoration":True,"GPU_execution":False}))
+    def sample():
+        return torch.randn(32)
+    sampler=types.SimpleNamespace(sample=sample)
+    engine=types.SimpleNamespace(_pipeline=types.SimpleNamespace(tex_slat_sampler=sampler))
+    saved=torch.random.get_rng_state()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for stale in ({},{"SPATIALA_TEXTURE_NOISE_SEED":"43"}):
+                with patch.dict(os.environ,{"SPATIALA_PRODUCTION_DEFAULTS":"1","SPATIALA_TEXTURE_ATTN_MODE":"native",**stale},clear=True):
+                    for kind in ("512","1024","1024_cascade","1536_cascade"):
+                        torch.manual_seed(42)
+                        torch.randn(123)  # simulate prior stages consuming RNG
+                        state=torch.random.get_rng_state()
+                        expected=sample()
+                        expected_state=torch.random.get_rng_state()
+                        torch.random.set_rng_state(state)
+                        with tex.texture_noise_probe(tmp,engine,types.SimpleNamespace(pipeline_type=kind,seed=42)):
+                            assert sampler.sample is sample
+                            assert torch.equal(sampler.sample(),expected)
+                        assert sampler.sample is sample
+                        assert torch.equal(torch.random.get_rng_state(),expected_state)
+                        assert not list(Path(tmp).iterdir())
+    finally:
+        torch.random.set_rng_state(saved)
+    print("PRODUCTION_DEFAULTS "+json.dumps({"stage_scopes":checks,"P41_P42_profiles_exact":True,"tier_routing":True,"vanilla_texture_rng_all_pipelines":True,"no_production_texture_diagnostics":True,"native_selection":True,"environment_restoration":True,"GPU_execution":False}))
 if __name__=="__main__":main()
