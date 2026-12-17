@@ -19,8 +19,8 @@ def patch(raw):
     # resetCharts() calls, so a cursor skips already assigned faces.
     start=s.index("struct ClusteredCharts\n");end=s.index("struct ChartGeneratorType",start)
     section=s[start:end]
-    section=prior.replace_one(section,"\t\tm_facesLeft = 0;\n\t\tfor (uint32_t i = 0; i < faceCount; i++) {",
-        "\t\tm_seedOrder.clear(); m_seedCursor=0; m_seedOrderReady=false;\n\t\tm_facesLeft = 0;\n\t\tfor (uint32_t i = 0; i < faceCount; i++) {")
+    section=prior.replace_one(section,"\tvoid compute()\n\t{\n\t\tconst uint32_t faceCount = m_data.mesh->faceCount();\n\t\tm_facesLeft = 0;",
+        "\tvoid compute()\n\t{\n\t\tconst uint32_t faceCount = m_data.mesh->faceCount();\n\t\tm_seedOrder.clear(); m_seedCursor=0; m_seedOrderReady=false;\n\t\tm_facesLeft = 0;")
     section=prior.replace_one(section,"\tvoid resetCharts()\n\t{","\tvoid resetCharts()\n\t{\n        m_seedCursor=0;")
     section=prior.replace_one(section,"\tuint32_t m_facesLeft;","""    std::vector<uint32_t> m_seedOrder;
     size_t m_seedCursor=0;
