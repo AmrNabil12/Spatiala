@@ -26,8 +26,8 @@ def patch_packing(text):
         new = prior.replace_one(new,a,b)
     sub("\t\tint best_metric = INT_MAX;\n\t\tfor (int i = 0; i < attempts; i++) {", """\t\tint best_metric = INT_MAX;
         const char *mode = std::getenv("P4_PACK_MODE");
-        const bool hoist = mode && (std::strcmp(mode, "hoist") == 0 || std::strcmp(mode, "combined") == 0);
-        const bool interior = mode && (std::strcmp(mode, "interior") == 0 || std::strcmp(mode, "combined") == 0);
+        const bool hoist = mode && (::strcmp(mode, "hoist") == 0 || ::strcmp(mode, "combined") == 0);
+        const bool interior = mode && (::strcmp(mode, "interior") == 0 || ::strcmp(mode, "combined") == 0);
         const int chartW = chartBitImage->width(), chartH = chartBitImage->height();
         const int widths[2] = {chartW,chartH}, heights[2] = {chartH,chartW};
         const int xr[2] = {maxResolution ? min(w+1,(int)maxResolution-chartW) : w+1,
