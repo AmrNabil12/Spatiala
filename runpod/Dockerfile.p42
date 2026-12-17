@@ -1,0 +1,15 @@
+FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:023303810e5489e5f5df298738be8d9732744eba30ed83024d9cb25aa51ce60b
+WORKDIR /app
+COPY runpod/p41_stage_profiles.py runpod/p42_stage_profiles.py runpod/p42_lower_overlay.py runpod/p42_native.py runpod/flex_gemm_workspace.py tools/simplify_scan_candidate.py tools/flex_neighbor_specialization_probe.py /tmp/p42/
+RUN git init /tmp/p42/CuMesh && \
+    git -C /tmp/p42/CuMesh remote add origin https://github.com/JeffreyXiang/CuMesh.git && \
+    git -C /tmp/p42/CuMesh fetch --depth=1 origin 12289e1062f0603f2f0d0771b02e1395d247f26f && \
+    git -C /tmp/p42/CuMesh checkout --detach FETCH_HEAD && \
+    git init /tmp/p42/FlexGEMM && \
+    git -C /tmp/p42/FlexGEMM remote add origin https://github.com/JeffreyXiang/FlexGEMM.git && \
+    git -C /tmp/p42/FlexGEMM fetch --depth=1 origin 6dd94a859c26ee8246888502eada3dd8ad85532e && \
+    git -C /tmp/p42/FlexGEMM checkout --detach FETCH_HEAD && \
+    git -C /tmp/p42/FlexGEMM submodule update --init --recursive && \
+    python /tmp/p42/p42_lower_overlay.py && python /tmp/p42/p42_native.py && rm -rf /tmp/p42
+ARG SPATIALA_REVISION=unknown
+ENV SPATIALA_REVISION=${SPATIALA_REVISION}

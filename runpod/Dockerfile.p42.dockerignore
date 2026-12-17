@@ -1,0 +1,10 @@
+**
+!runpod/
+!runpod/p41_stage_profiles.py
+!runpod/p42_stage_profiles.py
+!runpod/p42_lower_overlay.py
+!runpod/p42_native.py
+!runpod/flex_gemm_workspace.py
+!tools/
+!tools/simplify_scan_candidate.py
+!tools/flex_neighbor_specialization_probe.py
