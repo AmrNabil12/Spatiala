@@ -152,6 +152,8 @@ class StreamWorker:
                     self.worker.store = None
                 result["global_hydration_seconds"] = hydration_seconds
                 result["global_hydration_attempted"] = hydration_attempted
+                result["global_hydration_details"] = (getattr(self.cache,"last_hydration",None)
+                                                      if hydration_attempted else None)
                 attempts = list((staged / "attempts").glob("*"))
                 if len(attempts) == 1:
                     reports, omitted = collect_reports(directory, attempts[0])

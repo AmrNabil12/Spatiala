@@ -441,6 +441,8 @@ class Trellis2Engine:
         self.vram_gb: float | None = None
         self.low_vram: bool | None = None
         self.load_time_s: float | None = None
+        self.weight_load_threads = None
+        self.weight_load_time_s = None
         self._pipeline: Any = None
         self._torch: Any = None
         self._o_voxel: Any = None
@@ -481,7 +483,15 @@ class Trellis2Engine:
             token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
             if token:
                 os.environ.setdefault("HF_TOKEN", token)
-            pipeline = Trellis2ImageTo3DPipeline.from_pretrained(self.model_id)
+            if __package__:
+                from .global_weights import weight_load_threads
+            else:
+                from global_weights import weight_load_threads
+            weights_started = time.monotonic()
+            with weight_load_threads(torch) as thread_info:
+                self.weight_load_threads = thread_info
+                pipeline = Trellis2ImageTo3DPipeline.from_pretrained(self.model_id)
+            self.weight_load_time_s = time.monotonic() - weights_started
             # FlexGEMM reads ctx.needs_input_grad even inside the pipeline's no_grad forward.
             pipeline.models["tex_slat_decoder"].requires_grad_(False)
             self.low_vram = pipeline.low_vram

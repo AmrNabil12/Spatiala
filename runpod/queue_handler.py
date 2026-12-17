@@ -135,11 +135,13 @@ class PerformanceTiming:
                 "SPATIALA_VANILLA_EXPORT", "SPATIALA_GPU_TIER", "SPATIALA_REVISION",
                 "ATTN_BACKEND", "SPARSE_ATTN_BACKEND", "SPARSE_CONV_BACKEND",
                 "SPATIALA_1536_SPARSE_SDPA", "SPATIALA_1536_LR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_MATH", "SPATIALA_1536_HR_SDPA_HYBRID", "SPATIALA_1536_LR_SDPA_EFFICIENT_BF16", "SPATIALA_REUSE_COND_RESIDENCY",
-                "SPATIALA_PACKED_COORD_UNIQUE", "SPATIALA_FINAL_ONLY_SAMPLING", "SPATIALA_STAGE_GEOMETRY", "SPATIALA_MATERIAL_TRACE", "SPATIALA_TEXTURE_NOISE_SEED", "SPATIALA_TEXTURE_ATTN_MODE", "SPATIALA_TEXTURE_REPLAY_CAPTURE", "SPATIALA_TEXTURE_REPLAY_ROI", "SPATIALA_TEXTURE_DECODER_PRECISION")
+                "SPATIALA_PACKED_COORD_UNIQUE", "SPATIALA_FINAL_ONLY_SAMPLING", "SPATIALA_STAGE_GEOMETRY", "SPATIALA_MATERIAL_TRACE", "SPATIALA_TEXTURE_NOISE_SEED", "SPATIALA_TEXTURE_ATTN_MODE", "SPATIALA_TEXTURE_REPLAY_CAPTURE", "SPATIALA_TEXTURE_REPLAY_ROI", "SPATIALA_TEXTURE_DECODER_PRECISION", "SPATIALA_GLOBAL_HYDRATE_WORKERS", "SPATIALA_WEIGHT_LOAD_THREADS")
         publish_json(directory / "performance-timing.json", {
             "marks": self.marks, "calls": self.calls, "sources": self.sources,
             "warnings": self.warnings, "gpu": getattr(engine, "gpu_name", None),
             "model_load_time_s": getattr(engine, "load_time_s", None),
+            "weight_load_time_s": getattr(engine, "weight_load_time_s", None),
+            "weight_load_threads": getattr(engine, "weight_load_threads", None),
             "environment": {k: os.getenv(k) for k in keys},
             "limitations": "Inclusive host wall times; nested calls overlap. Async CUDA work can be charged to later calls. No added CUDA synchronization. Model load time may belong to an earlier warm-worker job."
         })

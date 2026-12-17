@@ -11,10 +11,73 @@ import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 LOG = logging.getLogger(__name__)
 BLOB = re.compile(r"[a-f0-9]{40}|[a-f0-9]{64}")
 REPO = re.compile(r"models--[A-Za-z0-9_.-]+--[A-Za-z0-9_.-]+")
+
+# Each copy owns at most two 4 MiB read buffers at a time. 64 concurrent
+# copies bound buffer memory to about 512 MiB, excluding OS page cache.
+MAX_HYDRATE_WORKERS = 64
+
+def hydration_workers(value, pending):
+    """max schedules every missing blob up to the bounded I/O pool limit."""
+    if value == "max":
+        requested = MAX_HYDRATE_WORKERS
+    else:
+        requested = int(value)
+        if not 1 <= requested <= MAX_HYDRATE_WORKERS:
+            raise ValueError("Global hydration workers must be 1-64 or max")
+    return min(requested, pending)
+
+def available_cpu_threads():
+    """Respect both the worker's CPU affinity and its cgroup CPU quota."""
+    try:
+        count = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        count = os.cpu_count() or 1
+    # Container Linux normally exposes the effective quota at this path.
+    try:
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()
+        if quota != "max":
+            count = min(count, max(1, int(quota)//int(period)))
+    except (OSError, ValueError, ZeroDivisionError):
+        try:
+            quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
+            period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
+            if quota > 0:
+                count = min(count, max(1, quota//period))
+        except (OSError, ValueError, ZeroDivisionError):
+            pass
+    return max(1,count)
+
+@contextmanager
+def weight_load_threads(torch, setting=None):
+    """Temporarily raise CPU intra-op threads; no concurrent constructors."""
+    setting = os.getenv("SPATIALA_WEIGHT_LOAD_THREADS","original") if setting is None else setting
+    if setting == "original":
+        yield None
+        return
+    original = torch.get_num_threads()
+    available = available_cpu_threads()
+    if setting == "max":
+        selected = available
+    else:
+        requested = int(setting)
+        if requested < 1:
+            raise ValueError("Weight load threads must be positive, max or original")
+        selected = min(requested,available)
+    LOG.info("Weight load CPU threads: original=%d selected=%d available=%d",
+             original,selected,available)
+    try:
+        if selected != original:
+            torch.set_num_threads(selected)
+        yield {"original":original,"selected":selected,"available":available}
+    finally:
+        if torch.get_num_threads() != original:
+            torch.set_num_threads(original)
+        LOG.info("Weight load CPU threads restored: %d",original)
 
 def blob_path(relative):
     p = Path(relative)
@@ -45,6 +108,7 @@ class GlobalWeights:
         self.local = Path(local or os.environ["HF_HUB_CACHE"])
         self.remote = Path(remote or "/runpod-volume/spatiala-hf-blobs-v1")
         self.manifest = self.remote / "manifest.json"
+        self.last_hydration = None
 
     def hydrate(self):
         started = time.monotonic()
@@ -54,9 +118,9 @@ class GlobalWeights:
         rows = json.loads(self.manifest.read_text())
         if not isinstance(rows, dict) or not rows:
             raise ValueError("Invalid Global Volume cache manifest")
-        workers = int(os.getenv("SPATIALA_GLOBAL_HYDRATE_WORKERS", "1"))
-        if not 1 <= workers <= 8:
-            raise ValueError("Global hydration workers must be 1-8")
+        setting = os.getenv("SPATIALA_GLOBAL_HYDRATE_WORKERS", "1")
+        # Validate even on a warm cache.
+        hydration_workers(setting, 0)
         tasks = []
         reused = 0
         for relative, info in rows.items():
@@ -96,7 +160,7 @@ class GlobalWeights:
                 return info["bytes"]
             finally:
                 temp.unlink(missing_ok=True)
-        active = min(workers, len(tasks))
+        active = hydration_workers(setting,len(tasks))
         LOG.info("Global hydration started: blobs=%d reused=%d workers=%d bytes=%d",
                  len(tasks), reused, active, sum(row[2]["bytes"] for row in tasks))
         if active > 1:
@@ -105,6 +169,9 @@ class GlobalWeights:
         else:
             copied = sum(hydrate_one(task) for task in tasks)
         elapsed = time.monotonic() - started
+        self.last_hydration = {"setting":setting,"workers":active,"copied_blobs":len(tasks),
+                               "reused_blobs":reused,"bytes":copied,"seconds":elapsed,
+                               "mib_per_s":copied / 1024**2 / max(elapsed,.001)}
         LOG.info("Global weight mirror hydrated: %d blobs; copied=%d reused=%d workers=%d bytes=%d seconds=%.3f MiB/s=%.2f",
                  len(rows), len(tasks), reused, active, copied, elapsed,
                  copied / 1024**2 / max(elapsed, .001))
