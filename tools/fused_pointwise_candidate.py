@@ -14,14 +14,30 @@ def pointwise(X,Y,S,B,O,N,C:tl.constexpr,BLOCK:tl.constexpr,GATE:tl.constexpr):
     dtype=a.dtype
     # Stock PyTorch materializes the multiply in the original dtype before
     # performing the addition. Force that rounding, and disable FP fusion.
-    prod=(a.to(tl.float32)*s.to(tl.float32)).to(dtype).to(tl.float32)
     if GATE:
-        residual=tl.load(Y+i,mask,other=0).to(tl.float32)
-        out=residual+prod
+        bias=tl.load(Y+i,mask,other=0).to(tl.float32)
     else:
         bias=tl.load(B+c).to(tl.float32)
-        out=prod+bias
-    tl.store(O+i,out.to(dtype),mask)
+    if dtype == tl.bfloat16:
+        # Ada lowers some BF16 arithmetic through FMA instructions even
+        # when contraction is disabled. Pin the two FP32 operations and the
+        # intervening BF16 round explicitly instead of accepting that lowering.
+        out=tl.inline_asm_elementwise(
+            asm="""{
+                .reg .f32 t,p;
+                .reg .b16 r;
+                mul.rn.f32 t,$1,$2;
+                cvt.rn.bf16.f32 r,t;
+                cvt.f32.bf16 p,r;
+                add.rn.f32 t,p,$3;
+                cvt.rn.bf16.f32 $0,t;
+            }""",
+            constraints="=h,f,f,f",args=[a.to(tl.float32),s.to(tl.float32),bias],
+            dtype=tl.bfloat16,is_pure=True,pack=1)
+    else:
+        prod=(a.to(tl.float32)*s.to(tl.float32)).to(dtype).to(tl.float32)
+        out=(bias+prod if GATE else prod+bias).to(dtype)
+    tl.store(O+i,out,mask)
 
 def reference(a,scale,bias,residual=None):
     rounded=(a.float()*scale.float()).to(a.dtype).float()
