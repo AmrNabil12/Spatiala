@@ -2,7 +2,7 @@ name: Build Spatiala RunPod image
 
 on:
   push:
-    branches: [main, 'fix/queue-migration-validation', 'test-image', 'release/1536-sdpa', 'investigation/production-performance']
+    branches: [main, 'fix/queue-migration-validation', 'test-image', 'release/1536-sdpa', 'investigation/production-performance', 'release/production-p41-p42']
     paths:
       - 'trellis2/**'
       - 'o-voxel/**'
@@ -38,6 +38,8 @@ jobs:
       - run: python -m pip install -r requirements-test.txt
       - run: python -m unittest discover -s tests -q
       - run: bash -n runpod/start.sh
+      - if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release/production-p41-p42'
+        run: python -u tools/production_defaults_probe.py
 
   build-and-push:
     needs: test
@@ -85,7 +87,20 @@ jobs:
         run: |
           recipe=runpod/Dockerfile
           cache_tag="${{ steps.image.outputs.cache_tag }}"
-          if [[ "$GITHUB_REF" == refs/heads/investigation/production-performance ]]; then
+          if [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/heads/release/production-p41-p42 ]]; then
+            # Fail closed on later runtime changes not explicitly incorporated
+            # into the pinned qualified runtime. Never silently ship old code.
+            git fetch --no-tags --depth=1 origin b5f6077a2355c51967de189d3b3a64c7cd7d6fcf
+            git diff --name-only b5f6077a2355c51967de189d3b3a64c7cd7d6fcf "$GITHUB_SHA" -- runpod trellis2 o-voxel | python -c '
+          import sys
+          allowed={"runpod/production_defaults.py","runpod/production_overlay.py","runpod/Dockerfile.production","runpod/Dockerfile.production.dockerignore"}
+          unexpected=set(sys.stdin.read().splitlines())-allowed
+          if unexpected:
+              raise SystemExit("Production runtime changed; update qualified overlay: "+str(sorted(unexpected)))
+          '
+            recipe=runpod/Dockerfile.production
+            cache_tag=buildcache-production-overlay
+          elif [[ "$GITHUB_REF" == refs/heads/investigation/production-performance ]]; then
             base=29bfa62366d461f36f864f992f8b539567bd90a6
             git fetch --no-tags --depth=1 origin "$base"
             if git diff --name-only "$base" "$GITHUB_SHA" | python -c '

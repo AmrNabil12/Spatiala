@@ -1,0 +1,8 @@
+# GPU-qualified P42 runtime with exact P41 Ada binary backups.
+# Do not replace this digest with a moving tag.
+FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:e417b7449527d60cb837d001af29652b8edd2f541de2f0d8d05a8b2c1fd62d21
+WORKDIR /app
+COPY runpod/production_defaults.py runpod/production_overlay.py runpod/p42_stage_profiles.py runpod/texture_noise_probe.py /tmp/production/
+RUN python /tmp/production/production_overlay.py && bash -n /app/start.sh && rm -rf /tmp/production
+ARG SPATIALA_REVISION=unknown
+ENV SPATIALA_REVISION=${SPATIALA_REVISION}
