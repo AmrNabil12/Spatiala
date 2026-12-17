@@ -1,0 +1,11 @@
+FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:a92ce75630400b43e656e6dde20d5c179de3c894058e3ef56c77421ece576c6f
+WORKDIR /app
+COPY runpod/uv_final_overlay.py runpod/verified_blob_receipt.py /tmp/uv-final/
+COPY tools/uv_native_cpu_probe.py tools/uv_packing_cpu_probe.py tools/uv_chart_scheduler_cpu_probe.py tools/uv_combined_cpu_probe.py tools/uv_tail_cpu_probe.py tools/uv_segment_cpu_probe.py tools/uv_grid_reuse_cpu_probe.py /tmp/uv-final/tools/
+RUN git init /tmp/uv-final/CuMesh && \
+    git -C /tmp/uv-final/CuMesh remote add origin https://github.com/JeffreyXiang/CuMesh.git && \
+    git -C /tmp/uv-final/CuMesh fetch --depth=1 origin 12289e1062f0603f2f0d0771b02e1395d247f26f && \
+    git -C /tmp/uv-final/CuMesh checkout --detach FETCH_HEAD && \
+    python /tmp/uv-final/uv_final_overlay.py && rm -rf /tmp/uv-final
+ARG SPATIALA_REVISION=unknown
+ENV SPATIALA_REVISION=${SPATIALA_REVISION}

@@ -6,6 +6,7 @@ import uv_native_cpu_probe as prior
 import uv_packing_cpu_probe as packing
 import uv_combined_cpu_probe as combined
 import uv_tail_cpu_probe as tail
+import uv_segment_cpu_probe as segmentation
 
 def patch(raw):
     s=combined.notify(combined.combined(raw))
@@ -51,14 +52,28 @@ def patch(raw):
     bool m_gridReady=false;
     std::vector<uint32_t> m_touchedCells;
 \tArray<uint32_t> m_cellDataOffsets;""")
-    return "#include <vector>\n"+s[:start]+section+s[end:]
+    s="#include <vector>\n#include <chrono>\n"+s[:start]+section+s[end:]
+    s=prior.replace_one(s,"static bool p4WakeTop()\n{", """static bool p21ChartWakeAll() {
+    static const bool enabled=[] {const char *v=std::getenv("P21_CHART_WAKE_ALL"); return v && v[0]=='1';}();
+    return enabled;
+}
+static bool p4WakeTop()
+{""")
+    s=prior.replace_one(s,"task.func = runMeshComputeChartsTask;\n\t\t\ttaskScheduler->run(taskGroup, task, p4WakeTop());",
+        "task.func = runMeshComputeChartsTask;\n\t\t\ttaskScheduler->run(taskGroup, task, p4WakeTop() && !p21ChartWakeAll());")
+    return s
+
+def runtime_patch(raw):
+    s=segmentation.profile(patch(raw))
+    s=prior.replace_one(s,"if(ms>=25.0) fprintf", 'if(ms>=250.0 && std::getenv("P21_TRACE_SLOW_CHARTS")) fprintf')
+    return s
 
 def main():
     p=argparse.ArgumentParser();p.add_argument("--source",type=Path,required=True);p.add_argument("--threads",type=int,default=4);a=p.parse_args()
     native=a.source/"third_party/xatlas"
     assert prior.sha(native/"xatlas.cpp")==packing.SOURCE_SHA
     with tempfile.TemporaryDirectory() as d:
-        d=Path(d);(d/"xatlas.cpp").write_text(patch((native/"xatlas.cpp").read_text()))
+        d=Path(d);(d/"xatlas.cpp").write_text(runtime_patch((native/"xatlas.cpp").read_text()))
         (d/"probe.cpp").write_text(tail.harness())
         subprocess.run(["g++","-std=c++17","-O3","-DNDEBUG","-pthread","-I",str(native),str(d/"xatlas.cpp"),str(d/"probe.cpp"),"-o",str(d/"probe")],check=True)
         for workload,n in (("mixed",8192),("tail",8192)):
@@ -67,7 +82,7 @@ def main():
             for rep in range(2):
                 for mode in modes if rep==0 else modes[::-1]:
                     env=dict(os.environ,P4_NATIVE_THREADS=str(a.threads),P4_WAKE_ONE="1",P4_SAFE_QUEUE="1",
-                        P4_SCHED_POLICY="none" if mode in ("rollback","hybrid") else "top",P4_PACK_MODE="combined",
+                        P4_SCHED_POLICY="top",P4_PACK_MODE="combined",P21_CHART_WAKE_ALL=str(int(mode in ("rollback","hybrid"))),
                         P21_GRID_REUSE=str(int(mode in ("grid","hybrid"))))
                     out=d/"atlas.bin";out.unlink(missing_ok=True)
                     cp=subprocess.run([str(d/"probe"),str(n),str(out),workload,"default"],env=env,capture_output=True,text=True,timeout=180)
