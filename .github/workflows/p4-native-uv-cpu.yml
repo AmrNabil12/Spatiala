@@ -10,8 +10,20 @@ permissions:
   contents: read
 jobs:
   native-uv-cpu:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: full-4
+            args: '--sizes 109829 --threads 4 --repeats 2 --modes stock wake-one safe-queue wake-one-safe'
+          - label: full-16
+            args: '--sizes 109829 --threads 16 --repeats 2 --modes stock wake-one wake-one-safe'
+          - label: stress-64
+            args: '--sizes 16384 --threads 64 --repeats 2 --modes stock wake-one safe-queue wake-one-safe'
+          - label: packing-profile
+            args: '--sizes 109829 --threads 4 --repeats 2 --modes stock wake-one --profile'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - name: Fetch exact upstream xatlas source
@@ -21,12 +33,11 @@ jobs:
           git -C /tmp/p4-cumesh fetch --depth=1 origin 12289e1062f0603f2f0d0771b02e1395d247f26f
           git -C /tmp/p4-cumesh checkout --detach FETCH_HEAD
           nproc
-          cat /sys/fs/cgroup/cpu.max || true
       - name: Compile native CPU code and compare scheduler policies
-        run: python3 -u tools/uv_native_cpu_probe.py --source /tmp/p4-cumesh --out p4-results --sizes 2048 8192 --threads 4 16 --repeats 2
+        run: python3 -u tools/uv_native_cpu_probe.py --source /tmp/p4-cumesh --out p4-results ${{ matrix.args }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: p4-native-cpu-results
+          name: p4-native-cpu-${{ matrix.label }}
           path: p4-results
           if-no-files-found: warn

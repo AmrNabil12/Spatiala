@@ -40,6 +40,14 @@ def patch_source(text):
     }();
     return n;
 }
+static bool p4SafeQueue()
+{
+    static const bool enabled = [] {
+        const char *value = std::getenv("P4_SAFE_QUEUE");
+        return value && value[0] == '1' && value[1] == 0;
+    }();
+    return enabled;
+}
 static bool p4WakeOne()
 {
     static const bool enabled = [] {
@@ -72,6 +80,19 @@ static bool p4WakeOne()
     text = replace_one(text, original, candidate)
     text = replace_one(text, "ctx->taskScheduler->run(ctx->addMeshTaskGroup, task);",
                        "ctx->taskScheduler->run(ctx->addMeshTaskGroup, task, internal::p4WakeOne());")
+    # Independent candidate for two pre-existing task-publication hazards:
+    # increment the pending count before unlock, and copy the task under the
+    # lock instead of retaining an address into a growable queue.
+    text = replace_one(text, "\t\tgroup.queue.push_back(task);\n\t\tgroup.queueLock.unlock();\n\t\tgroup.ref++;",
+        "\t\tgroup.queue.push_back(task);\n\t\tif (p4SafeQueue()) group.ref++;\n\t\tgroup.queueLock.unlock();\n\t\tif (!p4SafeQueue()) group.ref++;")
+    text = replace_one(text, "\t\t\tTask *task = nullptr;\n\t\t\tgroup.queueLock.lock();",
+        "\t\t\tTask localTask;\n\t\t\tTask *task = nullptr;\n\t\t\tgroup.queueLock.lock();")
+    text = replace_one(text, "if (group.queueHead < group.queue.size())\n\t\t\t\ttask = &group.queue[group.queueHead++];",
+        "if (group.queueHead < group.queue.size()) {\n\t\t\t\tif (p4SafeQueue()) { localTask = group.queue[group.queueHead++]; task = &localTask; }\n\t\t\t\telse task = &group.queue[group.queueHead++];\n\t\t\t}")
+    text = replace_one(text, "\t\t\t\tTask *task = nullptr;\n\t\t\t\tfor (uint32_t i = 0; i < scheduler->m_maxGroups; i++)",
+        "\t\t\t\tTask localTask;\n\t\t\t\tTask *task = nullptr;\n\t\t\t\tfor (uint32_t i = 0; i < scheduler->m_maxGroups; i++)")
+    text = replace_one(text, "task = &group->queue[group->queueHead++];",
+        "if (p4SafeQueue()) { localTask = group->queue[group->queueHead++]; task = &localTask; }\n\t\t\t\t\t\telse task = &group->queue[group->queueHead++];")
     return text
 
 HARNESS = r'''
@@ -80,6 +101,7 @@ HARNESS = r'''
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -125,6 +147,7 @@ int main(int argc, char **argv) {
     const double submission=elapsed(t0);
     auto t=Clock::now(); xa::AddMeshJoin(atlas); const double join=elapsed(t);
     t=Clock::now(); xa::ComputeCharts(atlas); const double compute=elapsed(t);
+    if (std::getenv("P4_PROFILE")) xa::SetPrint(std::printf, true);
     t=Clock::now(); xa::PackCharts(atlas); const double pack=elapsed(t);
     if(atlas->meshCount!=n || !atlas->width || !atlas->height) throw std::runtime_error("atlas size");
     std::ofstream o(argv[2],std::ios::binary);
@@ -171,7 +194,11 @@ def main():
     p.add_argument("--sizes",type=int,nargs="+",default=[2048,8192])
     p.add_argument("--threads",type=int,nargs="+",default=[4,16])
     p.add_argument("--repeats",type=int,default=2)
+    p.add_argument("--modes", nargs="+", choices=["stock","wake-one","safe-queue","wake-one-safe"], default=["stock","wake-one"])
+    p.add_argument("--profile",action="store_true")
     args=p.parse_args()
+    if "stock" not in args.modes or len(set(args.modes))!=len(args.modes):
+        p.error("modes must contain stock exactly once")
     if any(n<1 for n in args.sizes) or any(t<2 or t>128 for t in args.threads) or args.repeats<2:
         p.error("positive sizes, 2-128 threads, and at least two repeats required")
     src=args.source.resolve()
@@ -193,20 +220,22 @@ def main():
         patched.write_text(patch_source((native/"xatlas.cpp").read_text()))
         harness=tmp/"probe.cpp";harness.write_text(HARNESS)
         binary=tmp/"probe"
-        subprocess.run(["g++","-std=c++17","-O3","-DNDEBUG","-pthread","-I",str(native),
+        subprocess.run(["g++","-std=c++17","-O3","-DNDEBUG","-pthread"]+(["-DXA_PROFILE=1"] if args.profile else [])+["-I",str(native),
                         str(patched),str(harness),"-o",str(binary)],check=True)
         for size in args.sizes:
             for threads in args.threads:
                 group=[]
                 for rep in range(args.repeats):
-                    for mode in (["stock","wake-one"] if rep%2==0 else ["wake-one","stock"]):
+                    for mode in (args.modes if rep%2==0 else list(reversed(args.modes))):
                         label=f"n{size}-t{threads}-r{rep}-{mode}"
                         output=tmp/"atlas.bin"
                         output.unlink(missing_ok=True)
-                        env=dict(os.environ,P4_NATIVE_THREADS=str(threads),P4_WAKE_ONE=str(int(mode=="wake-one")))
+                        env=dict(os.environ,P4_NATIVE_THREADS=str(threads),P4_WAKE_ONE=str(int(mode.startswith("wake-one"))),P4_SAFE_QUEUE=str(int(mode in ("safe-queue","wake-one-safe"))))
+                        if args.profile: env["P4_PROFILE"]="1"
+                        else: env.pop("P4_PROFILE",None)
                         try:
                             cp=subprocess.run([str(binary),str(size),str(output)],env=env,
-                                              capture_output=True,text=True,timeout=180)
+                                              capture_output=True,text=True,timeout=240)
                             (out/(label+".log")).write_text(cp.stdout+"\n"+cp.stderr)
                             cp.check_returncode()
                             line=next(x for x in cp.stdout.splitlines() if x.startswith("P4_JSON "))
@@ -214,15 +243,19 @@ def main():
                                                                repeat=rep,output_sha256=sha(output))
                             results.append(row);group.append(row)
                             print(json.dumps(row),flush=True)
+                            if args.profile:
+                                for detail in cp.stdout.splitlines():
+                                    if any(k in detail for k in ("Add charts (real):","Rasterize:","Dilate (padding):","Find location:","Blit:")):
+                                        print("P4_PROFILE "+label+" "+detail.strip(),flush=True)
                         except Exception as error:
                             failures.append({"label":label,"error":str(error)})
                             print(f"FAILED {label}: {error}",flush=True)
-                if len(group)==args.repeats*2:
+                if len(group)==args.repeats*len(args.modes):
                     hashes={x["output_sha256"] for x in group}
                     summary={"meshes":size,"threads":threads,"exact_all_runs":len(hashes)==1}
                     for key in ("submission_s","join_s","compute_s","pack_s"):
                         summary[key]={m:statistics.median(x[key] for x in group if x["mode"]==m)
-                                      for m in ("stock","wake-one")}
+                                      for m in args.modes}
                     print("P4_SUMMARY "+json.dumps(summary),flush=True)
                     if len(hashes)!=1:
                         failures.append({"group":f"n{size}-t{threads}","error":"Native outputs not exactly equal"})
