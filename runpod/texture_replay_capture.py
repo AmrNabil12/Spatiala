@@ -1,5 +1,5 @@
 """Bounded texture replay input and raw decoder material evidence; no inference changes."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import wraps
 import json
 import os
@@ -175,7 +175,15 @@ def texture_replay_capture(directory, engine, params):
     try:
         # This context must be entered before texture_noise_probe so the sample
         # wrapper sees the effective noise after the private-seed intervention.
-        with patch.object(sampler,"sample",sample), patch.object(pipe,"decode_tex_slat",decode):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sampler,"sample",sample))
+            stack.enter_context(patch.object(pipe,"decode_tex_slat",decode))
+            if os.getenv("SPATIALA_TEXTURE_DECODER_PRECISION","0")=="1":
+                if __package__:
+                    from .texture_decoder_precision import decoder_precision_probe
+                else:
+                    from texture_decoder_precision import decoder_precision_probe
+                stack.enter_context(decoder_precision_probe(pipe.models["tex_slat_decoder"],trace))
             yield
     finally:
         trace.report["complete"] = bool(trace.report["sampler_complete"] and

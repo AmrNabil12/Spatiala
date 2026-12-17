@@ -5,6 +5,6 @@ WORKDIR /app
 COPY runpod/memory_only.py runpod/perf_overlay.py /app/
 COPY trellis2/pipelines/trellis2_image_to_3d.py /tmp/spatiala-stock-pipeline.py
 RUN python /app/perf_overlay.py /tmp/spatiala-stock-pipeline.py /opt/TRELLIS.2/trellis2/pipelines/trellis2_image_to_3d.py /opt/TRELLIS.2/trellis2/pipelines/samplers/flow_euler.py && rm /tmp/spatiala-stock-pipeline.py
-COPY pipeline/drive_store.py runpod/queue_handler.py runpod/global_weights.py runpod/stream_worker.py runpod/stage_geometry.py runpod/material_trace.py runpod/material_support.py runpod/texture_noise_probe.py runpod/texture_replay_capture.py /app/
+COPY pipeline/drive_store.py runpod/queue_handler.py runpod/global_weights.py runpod/stream_worker.py runpod/stage_geometry.py runpod/material_trace.py runpod/material_support.py runpod/texture_noise_probe.py runpod/texture_replay_capture.py runpod/texture_decoder_precision.py /app/
 ARG SPATIALA_REVISION=unknown
 ENV SPATIALA_REVISION=${SPATIALA_REVISION}

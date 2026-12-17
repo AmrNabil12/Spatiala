@@ -151,7 +151,7 @@ RUN python -c "import decoder_evidence; assert decoder_evidence.smoke_test()"
 # so app-only changes need not unpack CUDA dependencies on a cold CI runner.
 COPY --link pipeline/job_protocol.py pipeline/stream_protocol.py pipeline/drive_store.py /app/
 COPY --link runpod/stream_worker.py runpod/global_weights.py /app/
-COPY --link runpod/stage_geometry.py runpod/material_trace.py runpod/texture_noise_probe.py runpod/texture_replay_capture.py runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py runpod/device_memory.py /app/
+COPY --link runpod/stage_geometry.py runpod/material_trace.py runpod/texture_noise_probe.py runpod/texture_replay_capture.py runpod/texture_decoder_precision.py runpod/queue_handler.py runpod/artifact_store.py runpod/gpu_policy.py runpod/device_memory.py /app/
 COPY --link runpod/server.py runpod/memory_probe.py runpod/geometry_fingerprint.py runpod/repro_oom.py runpod/download_weights.py runpod/deployment_revision.py /app/
 # .gitattributes and the startup-script test guarantee LF line endings. Setting
 # the mode during COPY avoids a RUN that would materialize the large base image.

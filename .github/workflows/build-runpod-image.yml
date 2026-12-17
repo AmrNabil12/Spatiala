@@ -101,6 +101,7 @@ jobs:
               "runpod/material_trace.py", "runpod/material_support.py", "tests/test_material_trace.py",
               "runpod/texture_noise_probe.py", "tests/test_texture_noise_probe.py",
               "runpod/texture_replay_capture.py", "tests/test_texture_replay_capture.py",
+              "runpod/texture_decoder_precision.py", "tests/test_texture_decoder_precision.py",
               "tests/test_gpu_performance_next.py", "tests/test_perf_overlay.py",
           }
           changed = set(sys.stdin.read().splitlines())
