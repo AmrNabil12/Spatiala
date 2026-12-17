@@ -82,8 +82,8 @@ class StreamTests(unittest.TestCase):
                     GlobalWeights(failed, remote).hydrate()
                 self.assertFalse((failed / bad).exists())
                 self.assertEqual(list(failed.rglob(".hydrate-*")), [])
-            with patch.dict(os.environ, {"SPATIALA_GLOBAL_HYDRATE_WORKERS": "9"}):
-                with self.assertRaisesRegex(ValueError, "1-8"):
+            with patch.dict(os.environ, {"SPATIALA_GLOBAL_HYDRATE_WORKERS": "65"}):
+                with self.assertRaisesRegex(ValueError, "1-64"):
                     GlobalWeights(root / "invalid", remote).hydrate()
 
     def test_probe_worker_and_client(self):
