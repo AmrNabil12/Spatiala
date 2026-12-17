@@ -20,6 +20,9 @@ def main():
         assert env["SPATIALA_CROSS_KV_CACHE_MIB"]==("128" if tier==48 else "64")
         assert env["SPATIALA_DEFER_RESIDUAL"]==("1" if tier==48 else "0")
         assert env["SPATIALA_TRANSPORT"]=="runpod_queue_drive"
+        assert env["SPATIALA_1536_SPARSE_SDPA"]==("1" if tier==48 else "0")
+        assert all(env[key]=="0" for key in ("SPATIALA_1536_LR_SDPA_MATH","SPATIALA_1536_LR_SDPA_EFFICIENT_BF16","SPATIALA_1536_HR_SDPA_MATH","SPATIALA_1536_HR_SDPA_HYBRID"))
+        assert d.effective_settings(tier,{"SPATIALA_1536_LR_SDPA_MATH":"1"})["SPATIALA_1536_LR_SDPA_MATH"]=="0"
         with patch.dict(os.environ,env,clear=True):
             for kind in ("512","1024","1024_cascade","1536_cascade"):
                 if tier==24 and kind=="1536_cascade":assert not p.enabled(kind);continue

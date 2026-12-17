@@ -54,7 +54,7 @@ def settings(tier):
         SPATIALA_P41_BEST_STAGES="1" if high else "0",
         SPATIALA_P42_LOWER_STAGES="1",
         SPATIALA_1536_SPARSE_SDPA="1" if high else "0",
-        SPATIALA_1536_LR_SDPA_MATH="1" if high else "0",
+        SPATIALA_1536_LR_SDPA_MATH="0",
         SPATIALA_DEFER_RESIDUAL="1" if high else "0",
         SPATIALA_CROSS_KV_CACHE_MIB="128" if high else "64",
         SPATIALA_GLOBAL_HYDRATE_WORKERS="8",
