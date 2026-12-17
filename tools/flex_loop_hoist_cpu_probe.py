@@ -59,6 +59,7 @@ def main():
                     "sorted_idx":"*i32","output":"*fp16","valid_kernel":"*i32","valid_kernel_seg":"*i32"}
                 const={"N":131072,"LOGN":17,"Ci":ci,"Co":co,"V":27,"B1":32,"B2":64,"BK":bk,"HAS_BIAS":True,"allow_tf32":False}
                 sig.update({k:"constexpr" for k in const})
+                sig={k:sig[k] for k in kernel.arg_names}
                 binary=triton.compile(ASTSource(kernel,sig,constexprs=const),target=GPUTarget("cuda",89,32),options={"num_warps":4,"num_stages":2})
                 ptx=binary.asm["ptx"]
                 rows[mode]={"bytes":len(binary.asm["cubin"]),"shared":binary.metadata.shared,
