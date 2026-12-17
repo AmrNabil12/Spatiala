@@ -31,7 +31,7 @@ def build(source,root):
     }
 
     void ComputeCharts(cumesh_xatlas::ChartOptions options,""")
-    b=prior.replace_one(b,'.def("add_mesh", &XAtlasWrapper::AddMesh)', '.def("add_mesh", &XAtlasWrapper::AddMesh)\n        .def("join_for_probe", &XAtlasWrapper::JoinForProbe)')
+    b=prior.replace_one(b,'.def("add_mesh", &cumesh_xatlas::XAtlasWrapper::AddMesh)', '.def("add_mesh", &cumesh_xatlas::XAtlasWrapper::AddMesh)\n        .def("join_for_probe", &cumesh_xatlas::XAtlasWrapper::JoinForProbe)')
     binding=root/"binding.cpp";binding.write_text(b)
     os.environ["MAX_JOBS"]="1"
     m=load(name="_cumesh_xatlas",sources=[str(cpp),str(binding)],extra_include_paths=[str(native)],
