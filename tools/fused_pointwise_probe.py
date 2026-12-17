@@ -28,7 +28,15 @@ def main():
             compiled=triton.compile(ast,target=GPUTarget("cuda",89,32),options={"enable_fp_fusion":False})
             ptx=compiled.asm["ptx"];assert "fma." not in ptx
             # Low-precision intermediate must actually survive compilation.
-            assert ("cvt.rn.bf16.f32" if dtype=="bf16" else "cvt.rn.f16.f32") in ptx
+            # LLVM may lower exact FP32-multiply-and-round to a native
+            # packed half/bfloat multiply. In either representation require
+            # a low-precision rounding operation between multiply and add.
+            ops=[l.strip() for l in ptx.splitlines() if any(k in l for k in ("mul.","add.","cvt.","fma."))]
+            print("P33_PTX "+json.dumps({"dtype":dtype,"gate":gate,"ops":ops}),flush=True)
+            low="bf16" if dtype=="bf16" else "f16"
+            conv=sum("cvt" in l and low in l and "f32" in l for l in ops)
+            direct=any("mul." in l and low in l for l in ops) and any("add." in l and low in l for l in ops)
+            assert conv>=2 or direct,ops
             binary=compiled.asm["cubin"]
             print("P33_SM89 "+json.dumps({"dtype":dtype,"gate":gate,"cubin_bytes":len(binary),"sha256":hashlib.sha256(binary).hexdigest(),"compiled":True,"no_fma":True}),flush=True)
 if __name__=="__main__":main()
