@@ -1,0 +1,30 @@
+# Build from the repository root; send only worker source to Docker.
+**
+!trellis2/
+!trellis2/**
+!o-voxel/
+!o-voxel/**
+!pipeline/
+!pipeline/job_protocol.py
+!runpod/
+!runpod/**
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+**/__pycache__/
+**/*.pyc
+**/.git
+**/.env*
+**/*.log
+**/*.so
+**/build/
+**/*.egg-info/
+
+# Include only the tested source transformations used by this overlay.
+!tools/
+!tools/inference_runtime_patch.py
+!tools/inference_cpu_candidates.py
+!tools/export_storage_cpu_candidates.py
+!tools/uv_native_cpu_probe.py
+!tools/uv_packing_cpu_probe.py
+!tools/uv_chart_scheduler_cpu_probe.py
+!tools/uv_combined_cpu_probe.py
