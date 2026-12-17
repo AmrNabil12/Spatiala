@@ -110,7 +110,7 @@ def build_native():
     if reports[0]!=reports[1]:raise RuntimeError("worker xatlas output mismatch")
     print("Verified original installed and candidate xatlas output equivalence; torch="+torch.__version__,flush=True)
     # Keep the original binary for provenance; rollback remains the accepted image.
-    backup=Path("/app/xatlas-p11");backup.mkdir(exist_ok=True)
+    backup=Path("/app/xatlas-p26");backup.mkdir(exist_ok=True)
     shutil.copy2(original,backup/original.name)
     shutil.copy2(candidate,original)
     print("Installed optimized xatlas: "+str(original),flush=True)

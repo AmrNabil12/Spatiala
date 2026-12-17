@@ -1,7 +1,7 @@
 FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:857a02ff8eae805da102ed4cad67879ca93552088f590e4ac72e32df092ba076
 WORKDIR /app
 COPY runpod/post_p26_deploy_overlay.py runpod/uv_final_overlay.py runpod/flex_gemm_workspace.py /tmp/post-p26/
-COPY tools/*_candidate.py tools/*_cpu_probe.py tools/inference_runtime_patch.py tools/inference_cpu_candidates.py /tmp/post-p26/tools/
+COPY tools/*_candidate.py tools/*_cpu_probe.py tools/inference_runtime_patch.py tools/inference_cpu_candidates.py tools/flex_neighbor_specialization_probe.py /tmp/post-p26/tools/
 COPY trellis2/models/sc_vaes/sparse_unet_vae.py trellis2/modules/sparse/spatial/spatial2channel.py trellis2/modules/sparse/attention/modules.py trellis2/modules/sparse/attention/rope.py trellis2/modules/sparse/transformer/modulated.py runpod/global_weights.py /tmp/post-p26/source/
 RUN git init /tmp/post-p26/CuMesh && \
     git -C /tmp/post-p26/CuMesh remote add origin https://github.com/JeffreyXiang/CuMesh.git && \

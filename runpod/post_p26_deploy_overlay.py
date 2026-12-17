@@ -131,6 +131,11 @@ def patch_python():
               "decoder_activation_candidate.py","decoder_norm_chunk_candidate.py","normalized_kv_candidate.py",
               "fused_pointwise_candidate.py","texture_export_candidate.py","hydration_watchdog_candidate.py"):
         shutil.copy2(HERE/"tools"/f,app/f)
+    start=app/"start.sh"
+    raw=start.read_text()
+    anchor="python -c 'import torch; from gpu_policy import validate_cuda; print(validate_cuda(torch))'"
+    raw=one(raw,anchor,anchor+"\npython -c 'import torch; assert torch.cuda.get_device_capability(0)==(8,9), \"P27-P39 experimental image requires Ada SM89\"'")
+    start.write_text(raw)
     print("P27-P39 inherited Python and texture padding verified",flush=True)
 
 def build_xatlas():
@@ -153,7 +158,11 @@ def build_native():
     # Build against the exact installed torch ABI, Ada only for this endpoint.
     env=dict(os.environ,MAX_JOBS="2",TORCH_CUDA_ARCH_LIST="8.9",BUILD_TARGET="cuda")
     for project,pkg,pattern,dist in ((cu,"cumesh","_C*.so","cumesh"),(fg,"flex_gemm/kernels","cuda*.so","flex_gemm")):
-        subprocess.run([sys.executable,"setup.py","build_ext","--inplace"],cwd=project,env=env,check=True)
+        # setup.py may merge packaged autotune defaults into HOME. Keep
+        # inherited cache contents untouched while compiling native extensions.
+        build_home=HERE/"build-home";build_home.mkdir(exist_ok=True)
+        subprocess.run([sys.executable,"setup.py","build_ext","--inplace"],
+                       cwd=project,env=dict(env,HOME=str(build_home)),check=True)
         new=list((project/pkg).glob(pattern))
         destdir=Path(importlib.metadata.distribution(dist).locate_file(pkg))
         old=list(destdir.glob(pattern))
