@@ -1,0 +1,26 @@
+name: P34 FlexGEMM ordered loop hoist offline CUDA
+on:
+  push:
+    branches: ['investigation/post-p26-cpu']
+    paths:
+      - 'tools/flex_loop_hoist_cpu_probe.py'
+      - '.github/workflows/p34-flex-loop-cpu.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  flex:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install triton==3.3.1
+      - run: |
+          git init /tmp/flex
+          git -C /tmp/flex remote add origin https://github.com/JeffreyXiang/FlexGEMM.git
+          git -C /tmp/flex fetch --depth=1 origin 6dd94a859c26ee8246888502eada3dd8ad85532e
+          git -C /tmp/flex checkout --detach FETCH_HEAD
+          python -u tools/flex_loop_hoist_cpu_probe.py --source /tmp/flex
