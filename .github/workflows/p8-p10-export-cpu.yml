@@ -1,0 +1,22 @@
+name: Export and storage CPU checks
+on:
+  push:
+    branches: ['investigation/inference-native-cpu']
+    paths:
+      - 'tools/export_storage_cpu_candidates.py'
+      - 'tools/export_storage_cpu_probe.py'
+      - '.github/workflows/p8-p10-export-cpu.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export-storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy opencv-python-headless
+      - run: python -u tools/export_storage_cpu_probe.py

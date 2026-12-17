@@ -108,8 +108,8 @@ def child(root):
                                 result.register_spatial_cache("probe",2)
                             return result
                         return v*.2+cond+torch.randn_like(v)*.001
-                    result=sampler.sample(model,noise,cond=.1,neg_cond=-.1,steps=7,rescale_t=1.5,
-                        guidance_strength=2.5,guidance_interval=(.2,.9),verbose=False,retain_history=history)
+                    result=sampler.sample(model,noise,cond=.1,neg_cond=-.1,steps=12,rescale_t=3.0,
+                        guidance_strength=7.5,guidance_rescale=.5,guidance_interval=(.6,1.0),verbose=False,retain_history=history)
                     out=result.samples
                     key=f"sampler-{sparse}-{conflict}-{history}"
                     outputs[key]={"sample":fingerprint(out.feats if sparse else out),
