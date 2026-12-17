@@ -26,7 +26,7 @@ ACCEPTED={
 CONFIGS={"ab2a8b183fd4fd5213e9898a7f499c7c857b1a86","e46164e905de0e68328f5f4b1f128b8dac608d97",
  "e17107bef522e2aded7b3bc22ef421b57e16e779","6e39aacbf7bd43d16d3dad35c95d43c0b17d6a4f",
  "b260bbc6cce80ccd7b61e32a40474225522b2043","cfd8d761e89aad595e97ec0cfe4b8469c9053583",
- "d949ce887c62645f6a927ee66bba2a0df56e383e","f71c87cda44a9a940fa3a2d250a0944d606d2245"}
+ "d949ce887c62645f6a927ee66bba2a0df56e383e","f71c87cda44a9a940fa3a2d250a0944d606d2245","9f3affaf13ab29fe48105229da9fab72ea8de716"}
 
 def load_dense(factory,path,method):
     from trellis2.modules.attention.rope import RotaryPositionEmbedder

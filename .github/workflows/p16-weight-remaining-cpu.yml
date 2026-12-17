@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model: [slat_flow_img2shape_dit_1_3B_512_bf16, slat_flow_imgshape2tex_dit_1_3B_512_bf16, slat_flow_imgshape2tex_dit_1_3B_1024_bf16, ss_flow_img_dit_1_3B_64_bf16, ss_dec_conv3d_16l8_fp16]
+        model: [ss_dec_conv3d_16l8_fp16]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
