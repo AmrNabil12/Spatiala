@@ -1,0 +1,8 @@
+FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:cba2a0c6444e1a92350524db6e9c2f1e5a74910a687957bfe4890715c3d4a36f
+WORKDIR /app
+COPY runpod/p41_stage_profiles.py runpod/p41_overlay.py tools/texture_export_candidate.py /tmp/p41/
+COPY o-voxel/o_voxel/postprocess.py /tmp/p41/o_voxel/
+COPY runpod/texture-padding.patch /tmp/p41/
+RUN cd /tmp/p41 && git apply --unidiff-zero texture-padding.patch && python p41_overlay.py && rm -rf /tmp/p41
+ARG SPATIALA_REVISION=unknown
+ENV SPATIALA_REVISION=${SPATIALA_REVISION}

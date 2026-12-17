@@ -1,0 +1,10 @@
+**
+!runpod/
+!runpod/p41_stage_profiles.py
+!runpod/p41_overlay.py
+!runpod/texture-padding.patch
+!tools/
+!tools/texture_export_candidate.py
+!o-voxel/
+!o-voxel/o_voxel/
+!o-voxel/o_voxel/postprocess.py
