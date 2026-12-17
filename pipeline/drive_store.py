@@ -361,7 +361,6 @@ class DriveStore:
             media.stream().close()
 
     def download(self, row, directory):
-        from googleapiclient.http import MediaIoBaseDownload
         info = validate_info(row["file"])
         fid = valid_id(row["id"])
         path = Path(directory) / info["name"]
@@ -393,6 +392,7 @@ class DriveStore:
             elif use_requests:
                 requests_download_small(fid, partial, info["bytes"])
             else:
+                from googleapiclient.http import MediaIoBaseDownload
                 with partial.open("wb") as f:
                     req = self.service.files().get_media(fileId=fid, supportsAllDrives=True)
                     downloader = MediaIoBaseDownload(f, req, chunksize=DOWNLOAD_CHUNK_SIZE)
