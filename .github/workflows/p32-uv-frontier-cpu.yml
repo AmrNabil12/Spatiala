@@ -1,0 +1,26 @@
+name: P32 native ordered UV boundary frontier CPU
+on:
+  push:
+    branches: ['investigation/post-p26-cpu']
+    paths:
+      - 'tools/uv_frontier_cpu_probe.py'
+      - '.github/workflows/p32-uv-frontier-cpu.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  uv:
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: [4,16]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git init /tmp/cumesh
+          git -C /tmp/cumesh remote add origin https://github.com/JeffreyXiang/CuMesh.git
+          git -C /tmp/cumesh fetch --depth=1 origin 12289e1062f0603f2f0d0771b02e1395d247f26f
+          git -C /tmp/cumesh checkout --detach FETCH_HEAD
+          python -u tools/uv_frontier_cpu_probe.py --source /tmp/cumesh --threads ${{ matrix.threads }}
