@@ -71,7 +71,7 @@ static bool p4WakeOne()
 \t\t}"""
     text = replace_one(text, original, candidate)
     text = replace_one(text, "ctx->taskScheduler->run(ctx->addMeshTaskGroup, task);",
-                       "ctx->taskScheduler->run(ctx->addMeshTaskGroup, task, p4WakeOne());")
+                       "ctx->taskScheduler->run(ctx->addMeshTaskGroup, task, internal::p4WakeOne());")
     return text
 
 HARNESS = r'''
