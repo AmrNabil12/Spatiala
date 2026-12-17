@@ -61,3 +61,36 @@ class TextureNoiseTests(unittest.TestCase):
             self.assertEqual([p.name for p in paths],["diagnostics.zip"])
             with zipfile.ZipFile(paths[0]) as z:
                 self.assertEqual(z.read("texture-noise-report.json"),b"{}")
+
+    def test_hybrid_scoped_dispatch_and_report(self):
+        from contextlib import contextmanager
+        n = Sparse(torch.ones(4,3), torch.arange(16).reshape(4,4))
+        shape = Sparse(torch.zeros(4,2),n.coords)
+        active = []
+        @contextmanager
+        def context(mode, report):
+            self.assertEqual(mode,"hybrid")
+            active.append(True)
+            try:
+                report["attention_calls"].update({"self":3,"cross":4})
+                yield
+            finally:
+                active.pop()
+        def sample(model, noise, **kwargs):
+            self.assertEqual(active,[True])
+            self.assertIs(kwargs["concat_cond"],shape)
+            return SimpleNamespace(samples=noise)
+        sampler = SimpleNamespace(sample=sample)
+        engine = SimpleNamespace(_pipeline=SimpleNamespace(tex_slat_sampler=sampler))
+        params = SimpleNamespace(pipeline_type="1536_cascade",seed=42)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "SPATIALA_TEXTURE_NOISE_SEED":"43", "SPATIALA_TEXTURE_ATTN_MODE":"hybrid"}):
+            with patch("runpod.texture_noise_probe.texture_attention",side_effect=context):
+                with texture_noise_probe(tmp,engine,params):
+                    sampler.sample("model",n,concat_cond=shape,cond=torch.ones(1))
+            report=json.loads((Path(tmp)/"texture-noise-report.json").read_text())
+            self.assertEqual(report["attention_calls"],{"self":3,"cross":4})
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["texture_attention_mode"],"hybrid")
+            self.assertIs(sampler.sample,sample)
+            self.assertEqual(active,[])
