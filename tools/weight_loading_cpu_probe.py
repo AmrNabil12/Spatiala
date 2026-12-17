@@ -109,6 +109,7 @@ def evaluate(jobs,actual):
         t=time.perf_counter()
         fp=[fingerprint(m) for m in ms]
         for m in ms:m.eval()
+        torch.set_num_threads(4) # fixed functional test thread count across loading modes
         torch.manual_seed(42) # pipeline seeds generation after loading
         outs=[]
         with torch.no_grad():
@@ -131,7 +132,8 @@ def evaluate(jobs,actual):
             row=run(mode,threads)
             key=(row["fingerprints"],row["linear_outputs"])
             if ref is None:ref=key
-            assert key==ref,(mode,"full model or functional output mismatch")
+            assert key[0]==ref[0],(mode,"parameter fingerprint mismatch",[(i,x["sha256"],ref[0][i]["sha256"]) for i,x in enumerate(key[0]) if x!=ref[0][i]])
+            assert key[1]==ref[1],(mode,"functional output mismatch",key[1],ref[1])
             times.append(row)
         out={"mode":mode,"threads":threads,"models":len(jobs),"exact":True,"tensors":sum(x["tensors"] for x in ref[0]),
             "materialized_bytes":sum(x["bytes"] for x in ref[0]),
