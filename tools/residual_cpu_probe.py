@@ -33,6 +33,7 @@ def main():
                         coord=torch.zeros(n,4,dtype=torch.int32);coord[:,1]=torch.arange(n)
                         feat=torch.randn(n,c,dtype=dtype);mask=torch.rand(n,8)>.5;mask[:,0]=True
                         block=SparseResBlockC2S3d(c,out,pred_subdiv=False).to(dtype).eval()
+                        block.norm1.float();block.norm2.float()
                         with torch.no_grad():block.conv2.weight.normal_(0,.01)
                         def inp():
                             x=SparseTensor(feat.clone(),coord.clone(),torch.Size([1,c]))
