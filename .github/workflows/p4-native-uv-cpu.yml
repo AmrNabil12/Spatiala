@@ -1,0 +1,32 @@
+name: P4 native xatlas CPU probe
+on:
+  push:
+    branches: ['investigation/uv-native-cpu']
+    paths:
+      - 'tools/uv_native_cpu_probe.py'
+      - '.github/workflows/p4-native-uv-cpu.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native-uv-cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact upstream xatlas source
+        run: |
+          git init /tmp/p4-cumesh
+          git -C /tmp/p4-cumesh remote add origin https://github.com/JeffreyXiang/CuMesh.git
+          git -C /tmp/p4-cumesh fetch --depth=1 origin 12289e1062f0603f2f0d0771b02e1395d247f26f
+          git -C /tmp/p4-cumesh checkout --detach FETCH_HEAD
+          nproc
+          cat /sys/fs/cgroup/cpu.max || true
+      - name: Compile native CPU code and compare scheduler policies
+        run: python3 -u tools/uv_native_cpu_probe.py --source /tmp/p4-cumesh --out p4-results --sizes 2048 8192 --threads 4 16 --repeats 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p4-native-cpu-results
+          path: p4-results
+          if-no-files-found: warn
