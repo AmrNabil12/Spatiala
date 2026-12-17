@@ -1,0 +1,15 @@
+# Experimental overlay on the exact accepted P3-MaxLoad linux/amd64 manifest.
+FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:061845492dbdb23c2ed244973d8ad68c04dca992d02c2986a782c6a306ec4ac8
+WORKDIR /app
+COPY runpod/combined_cpu_overlay.py /tmp/spatiala-combined/combined_cpu_overlay.py
+COPY tools/inference_runtime_patch.py tools/inference_cpu_candidates.py tools/export_storage_cpu_candidates.py tools/uv_native_cpu_probe.py tools/uv_packing_cpu_probe.py tools/uv_chart_scheduler_cpu_probe.py tools/uv_combined_cpu_probe.py /tmp/spatiala-combined/tools/
+COPY trellis2 /tmp/spatiala-combined/trellis2
+RUN git init /tmp/spatiala-combined/CuMesh && \
+    git -C /tmp/spatiala-combined/CuMesh remote add origin https://github.com/JeffreyXiang/CuMesh.git && \
+    git -C /tmp/spatiala-combined/CuMesh fetch --depth=1 origin 12289e1062f0603f2f0d0771b02e1395d247f26f && \
+    git -C /tmp/spatiala-combined/CuMesh checkout --detach FETCH_HEAD && \
+    python /tmp/spatiala-combined/combined_cpu_overlay.py && \
+    rm -rf /tmp/spatiala-combined
+ARG SPATIALA_REVISION=unknown
+ENV SPATIALA_REVISION=${SPATIALA_REVISION} \
+    P4_WAKE_ONE=1 P4_SAFE_QUEUE=1 P4_SCHED_POLICY=top P4_PACK_MODE=combined
