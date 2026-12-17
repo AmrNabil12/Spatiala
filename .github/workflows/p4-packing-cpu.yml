@@ -1,0 +1,47 @@
+name: P4 native packing CPU probe
+on:
+  push:
+    branches: ['investigation/uv-native-cpu']
+    paths:
+      - 'tools/uv_packing_cpu_probe.py'
+      - '.github/workflows/p4-packing-cpu.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  packing:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: grid-full
+            args: '--workload grid --size 109829 --repeats 3'
+          - label: mixed-full
+            args: '--workload mixed --size 109829 --repeats 3'
+          - label: mixed-large
+            args: '--workload mixed --size 243665 --repeats 2 --modes stock interior combined tuned combined-tuned'
+          - label: mixed-block
+            args: '--workload mixed --size 8192 --options block --repeats 2'
+          - label: mixed-fixed
+            args: '--workload mixed --size 8192 --options fixed --repeats 2'
+          - label: mixed-no-rotate
+            args: '--workload mixed --size 8192 --options no-rotate --repeats 2'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned CuMesh source
+        run: |
+          git init /tmp/p4-cumesh
+          git -C /tmp/p4-cumesh remote add origin https://github.com/JeffreyXiang/CuMesh.git
+          git -C /tmp/p4-cumesh fetch --depth=1 origin 12289e1062f0603f2f0d0771b02e1395d247f26f
+          git -C /tmp/p4-cumesh checkout --detach FETCH_HEAD
+          lscpu
+      - name: Benchmark packing candidates and exact UV output
+        run: python3 -u tools/uv_packing_cpu_probe.py --source /tmp/p4-cumesh --out p4-packing-results ${{ matrix.args }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: p4-packing-${{ matrix.label }}
+          path: p4-packing-results
+          if-no-files-found: warn
