@@ -1,0 +1,22 @@
+name: P39 normalized cross attention KV CPU integration
+on:
+  push:
+    branches: ['investigation/post-p26-cpu']
+    paths:
+      - 'tools/normalized_kv*'
+      - '.github/workflows/p39-kv-cpu.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install numpy tqdm easydict
+      - run: SPARSE_CONV_BACKEND=flex_gemm SPARSE_ATTN_BACKEND=flash_attn python -u tools/normalized_kv_probe.py
