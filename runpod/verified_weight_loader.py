@@ -113,7 +113,30 @@ def load_verified(path,config_file,model_file,config,factory,kwargs):
     # Fail closed if the installed runtime disagrees with our CPU reference.
     fp=fingerprint(model)
     if fp["sha256"]!=state_hash:
-        raise RuntimeError("P13 loaded state fingerprint mismatch: "+name+" got "+fp["sha256"]+" expected "+state_hash)
+        # The dense RoPE buffer is generated, not part of the checkpoint;
+        # CPU vector-math implementations can differ across host architectures.
+        # If the full CPU reference hash differs, still require exact checkpoint
+        # bytes after the original dtype conversion AND exact local regeneration.
+        if kind!="SparseStructureFlowModel" or generated!=["rope_phases"]:
+            raise RuntimeError("P13 loaded state fingerprint mismatch: "+name+" got "+fp["sha256"]+" expected "+state_hash)
+        state=load_file(str(model_file),device="cpu")
+        actual=model.state_dict()
+        if set(actual)-set(state)!={"rope_phases"} or set(state)-set(actual):
+            raise RuntimeError("P13 unexpected missing dense state")
+        for key,src in state.items():
+            dest=actual[key]
+            ref=src.to(dest.dtype).contiguous()
+            if not torch.equal(ref.reshape(-1).view(torch.uint8),dest.contiguous().reshape(-1).view(torch.uint8)):
+                raise RuntimeError("P13 checkpoint tensor mismatch: "+key)
+        from trellis2.modules.attention.rope import RotaryPositionEmbedder
+        with torch.device("cpu"):
+            rope=RotaryPositionEmbedder(model.model_channels//model.num_heads,3)
+            coords=torch.meshgrid(*[torch.arange(model.resolution) for _ in range(3)],indexing="ij")
+            ref=rope(torch.stack(coords,dim=-1).reshape(-1,3))
+        dest=actual["rope_phases"]
+        if tensor_signature(ref)!=tensor_signature(dest) or not torch.equal(ref.contiguous().reshape(-1).view(torch.uint8),dest.contiguous().reshape(-1).view(torch.uint8)):
+            raise RuntimeError("P13 locally generated dense RoPE buffer mismatch")
+        LOG.info("P13 dense RoPE host fingerprint differs from reference; all checkpoint tensors and locally regenerated buffer verified exactly")
     # Check hidden sparse RoPE frequency attributes against an independent CPU
     # reconstruction using the original deterministic constructor.
     from trellis2.modules.sparse.attention.rope import SparseRotaryPositionEmbedder
