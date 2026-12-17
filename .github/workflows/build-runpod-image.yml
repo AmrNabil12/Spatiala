@@ -91,7 +91,7 @@ jobs:
             # Fail closed on later runtime changes not explicitly incorporated
             # into the pinned qualified runtime. Never silently ship old code.
             git fetch --no-tags --depth=1 origin b5f6077a2355c51967de189d3b3a64c7cd7d6fcf
-            git diff --name-only b5f6077a2355c51967de189d3b3a64c7cd7d6fcf "$GITHUB_SHA" -- runpod trellis2 o-voxel | python -c '
+            git diff --name-only b5f6077a2355c51967de189d3b3a64c7cd7d6fcf "$GITHUB_SHA" -- runpod trellis2 o-voxel pipeline | python -c '
           import sys
           allowed={"runpod/production_defaults.py","runpod/production_overlay.py","runpod/Dockerfile.production","runpod/Dockerfile.production.dockerignore"}
           unexpected=set(sys.stdin.read().splitlines())-allowed
@@ -150,7 +150,7 @@ jobs:
             type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.recipe.outputs.cache_tag }}
             type=registry,ref=${{ steps.image.outputs.name }}:buildcache
             type=registry,ref=${{ steps.image.outputs.legacy_cache }}
-          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:${{ steps.recipe.outputs.cache_tag }},mode=max
+          cache-to: ${{ steps.recipe.outputs.file != 'runpod/Dockerfile.production' && format('type=registry,ref={0}:{1},mode=max', steps.image.outputs.name, steps.recipe.outputs.cache_tag) || '' }}
           build-args: |
             MAX_JOBS=2
             SPATIALA_REVISION=${{ github.sha }}

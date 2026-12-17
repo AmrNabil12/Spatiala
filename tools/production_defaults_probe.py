@@ -2,7 +2,7 @@ import os,sys,json,tempfile,types,subprocess
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT/"runpod"))
+sys.path[:0]=[str(ROOT/"runpod"),str(ROOT)]
 import production_defaults as d
 import production_overlay as o
 import p42_stage_profiles as ref
