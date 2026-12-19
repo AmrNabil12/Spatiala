@@ -14,6 +14,7 @@ import sys
 import time
 import traceback
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,6 @@ from typing import Sequence
 PROJECT_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL_PATH = PROJECT_DIR / "weights" / "gesture_recognizer.task"
 EXPORT_DIR = PROJECT_DIR / "unity_export"
-PID_FILE = EXPORT_DIR / ".gesture_bridge.pid"
 LOG_FILE = EXPORT_DIR / "gesture_bridge.log"
 GESTURE_RECOGNIZER_URL = (
     "https://storage.googleapis.com/mediapipe-models/"
@@ -338,6 +338,9 @@ class GestureTracker:
             raw_roll = _wrap_angle_deg(
                 angle_deg - (self._prev_two_hand_angle if self._prev_two_hand_angle is not None else angle_deg)
             )
+            # Detection order is unstable. A line joining two palms has a
+            # 180-degree period, so reversing the hands must not spin the model.
+            raw_roll = (raw_roll + 90.0) % 180.0 - 90.0
             if abs(raw_roll) < 1.2:
                 raw_roll = 0.0
             rot_z = self._filter_val(self._roll_filter, raw_roll, now) * self.roll_gain * sens if self.axes["Z"] else 0.0
@@ -701,6 +704,8 @@ def _read_loaded_model_name(export_dir: Path = EXPORT_DIR) -> str | None:
         return None
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         glb_str = str(data.get("glb", "")).strip()
         return Path(glb_str.replace("\\", "/")).name if glb_str else None
     except (OSError, ValueError, TypeError):
@@ -798,6 +803,7 @@ def _open_camera(camera_index: int):
         cap.release()
         cap = cv2.VideoCapture(camera_index)
     if not cap.isOpened():
+        cap.release()
         raise RuntimeError(f"Could not open webcam index {camera_index}.")
 
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -847,7 +853,7 @@ class _PreviewWindow:
                     self._cv2_opened = True
                     print(f"[hand_gesture_bridge] Webcam preview opened (cv2): {self.title}", flush=True)
                 key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), ord("Q"), 27):
+                if key in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(self.title, cv2.WND_PROP_VISIBLE) == 0:
                     self._quit_requested = True
                 elif key in (ord("r"), ord("R")):
                     self._reset_requested = True
@@ -915,11 +921,31 @@ class _PreviewWindow:
             self._root = None
 
 
+@contextmanager
+def _single_bridge(directory: Path):
+    """Serialize camera startup as well as tracking. OS releases this on a crash."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".gesture_bridge.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError("Another gesture bridge is starting or already active.") from exc
+        yield
+
+
 def run_webcam(
     camera_index: int = 0,
     udp_host: str = "127.0.0.1",
     udp_port: int = 5055,
     show_preview: bool = True,
+    export_dir: Path = EXPORT_DIR,
+    follow_unity: bool = False,
 ) -> int:
     import cv2
     from mediapipe import Image as MpImage, ImageFormat
@@ -927,7 +953,6 @@ def run_webcam(
     from mediapipe.tasks.python import vision
 
     model_path = ensure_model_file()
-    cap = _open_camera(camera_index)
 
     options = vision.GestureRecognizerOptions(
         base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
@@ -946,23 +971,28 @@ def run_webcam(
     prev_loop_t = time.monotonic()
     fps = 0.0
 
-    PID_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
-
-    model_name = _read_loaded_model_name()
+    pid_file = export_dir / ".gesture_bridge.pid"
+    model_name = _read_loaded_model_name(export_dir)
     last_model_check = time.monotonic()
-    print(
-        f"[hand_gesture_bridge] Active (GestureRecognizer + 3D + OneEuro): webcam {camera_index} -> UDP {udp_host}:{udp_port} "
-        f"| Model: {model_name or 'waiting for Unity'}",
-        flush=True,
-    )
-
+    ready = False
+    failed_reads = 0
+    cap = None
     try:
         with vision.GestureRecognizer.create_from_options(options) as recognizer:
+            cap = _open_camera(camera_index)
+            last_reply = time.monotonic()
+            if follow_unity:
+                udp_host = socket.gethostbyname(udp_host)
+                sock.settimeout(.02)
             while True:
                 ok, frame = cap.read()
-                if not ok:
-                    break
+                if not ok or frame is None:
+                    failed_reads += 1
+                    if failed_reads >= 30:
+                        raise RuntimeError(f"Webcam {camera_index} stopped returning frames.")
+                    time.sleep(.03)
+                    continue
+                failed_reads = 0
 
                 now_mono = time.monotonic()
                 dt_loop = max(1e-4, now_mono - prev_loop_t)
@@ -970,7 +1000,7 @@ def run_webcam(
                 fps = (0.9 * fps + 0.1 * (1.0 / dt_loop)) if fps > 0 else (1.0 / dt_loop)
 
                 if now_mono - last_model_check >= 2.0:
-                    model_name = _read_loaded_model_name()
+                    model_name = _read_loaded_model_name(export_dir)
                     last_model_check = now_mono
 
                 frame = cv2.flip(frame, 1)
@@ -1002,6 +1032,28 @@ def run_webcam(
                     canned_gestures=canned_gestures,
                 )
                 sock.sendto(json.dumps(packet).encode("utf-8"), (udp_host, udp_port))
+
+                if follow_unity:
+                    try:
+                        reply, peer = sock.recvfrom(64)
+                    except (socket.timeout, ConnectionResetError):
+                        reply, peer = b"", None
+                    if reply != b"SpatialViewer" or peer != (udp_host, udp_port):
+                        if now_mono - last_reply > 10:
+                            if not ready:
+                                raise RuntimeError("Unity did not acknowledge gesture packets on UDP.")
+                            print("Unity stopped responding. Releasing webcam.", flush=True)
+                            break
+                        continue
+                    last_reply = now_mono
+
+                if not ready:
+                    temp = pid_file.with_suffix(".tmp")
+                    temp.write_text(str(os.getpid()), encoding="utf-8")
+                    os.replace(temp, pid_file)
+                    ready = True
+                    print(f"[hand_gesture_bridge] Tracking webcam {camera_index} -> "
+                          f"{udp_host}:{udp_port} | Model: {model_name or 'waiting for Unity'}", flush=True)
 
                 if preview.mode != "none":
                     if result.hand_landmarks:
@@ -1062,17 +1114,15 @@ def run_webcam(
                     )
     except KeyboardInterrupt:
         pass
-    except Exception as exc:
-        _log_error(exc)
-        raise
     finally:
         try:
-            if PID_FILE.is_file() and PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
-                PID_FILE.unlink(missing_ok=True)
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
         except OSError:
             pass
         sock.close()
-        cap.release()
+        if cap is not None:
+            cap.release()
         preview.close()
 
     return 0
@@ -1085,6 +1135,8 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=5055, help="Unity UDP port")
     parser.add_argument("--glb", type=Path, default=None, help="Optional .glb model to load in Unity before tracking")
     parser.add_argument("--no-preview", action="store_true", help="Disable webcam preview window (headless UDP only)")
+    parser.add_argument("--export-dir", type=Path, default=EXPORT_DIR, help="Unity watch directory")
+    parser.add_argument("--follow-unity", action="store_true", help="Wait for UDP replies and stop when Unity closes")
     args = parser.parse_args()
 
     try:
@@ -1099,13 +1151,15 @@ def main() -> int:
                 [SimpleNamespace(name=glb_path.stem, glb_path=glb_path)],
                 launch_gestures=False,
                 wait_for_load=True,
-                load_timeout=60.0,
+                export_dir=args.export_dir,
             )
 
-        return run_webcam(args.camera, args.host, args.port, show_preview=not args.no_preview)
+        with _single_bridge(args.export_dir):
+            return run_webcam(args.camera, args.host, args.port, show_preview=not args.no_preview,
+                              export_dir=args.export_dir, follow_unity=args.follow_unity or args.glb is not None)
     except Exception as exc:
-        _log_error(exc)
-        raise
+        _log_error(exc, args.export_dir / "gesture_bridge.log")
+        return 1
 
 
 if __name__ == "__main__":

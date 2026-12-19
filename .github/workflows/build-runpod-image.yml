@@ -2,7 +2,7 @@ name: Build Spatiala RunPod image
 
 on:
   push:
-    branches: [main, 'fix/queue-migration-validation', 'test-image', 'release/1536-sdpa', 'investigation/production-performance', 'release/production-p41-p42']
+    branches: [main, 'fix/queue-migration-validation', 'test-image', 'release/1536-sdpa', 'release/production-p41-p42']
     paths:
       - 'trellis2/**'
       - 'o-voxel/**'
@@ -91,44 +91,28 @@ jobs:
             # Fail closed on later runtime changes not explicitly incorporated
             # into the pinned qualified runtime. Never silently ship old code.
             git fetch --no-tags --depth=1 origin b5f6077a2355c51967de189d3b3a64c7cd7d6fcf
-            git diff --name-only b5f6077a2355c51967de189d3b3a64c7cd7d6fcf "$GITHUB_SHA" -- runpod trellis2 o-voxel pipeline | python -c '
+            git diff --name-status --no-renames b5f6077a2355c51967de189d3b3a64c7cd7d6fcf "$GITHUB_SHA" -- runpod trellis2 o-voxel pipeline | python -c '
           import sys
           allowed={"runpod/production_defaults.py","runpod/production_overlay.py","runpod/Dockerfile.production","runpod/Dockerfile.production.dockerignore"}
-          unexpected=set(sys.stdin.read().splitlines())-allowed
+          # Ignore only client changes, documentation and deletion of superseded recipes.
+          allowed.add("pipeline/unity.py")
+          retired={"combined_cpu_overlay.py","final_p26_overlay.py","perf_overlay.py",
+                   "post_p26_deploy_overlay.py","post_p4_overlay.py","uv_final_overlay.py"}
+          for tag in ("combined-cpu-overlay","p26-final","perf-overlay","post-p26","post-p4-overlay","uv-final"):
+              retired.update(("Dockerfile."+tag,"Dockerfile."+tag+".dockerignore"))
+          unexpected=set()
+          for line in sys.stdin:
+              status,path=line.rstrip("\n").split("\t",1)
+              if path in allowed or path.endswith(".md"):
+                  continue
+              if status=="D" and path in {"runpod/"+name for name in retired}:
+                  continue
+              unexpected.add(path)
           if unexpected:
               raise SystemExit("Production runtime changed; update qualified overlay: "+str(sorted(unexpected)))
           '
             recipe=runpod/Dockerfile.production
             cache_tag=buildcache-production-overlay
-          elif [[ "$GITHUB_REF" == refs/heads/investigation/production-performance ]]; then
-            base=29bfa62366d461f36f864f992f8b539567bd90a6
-            git fetch --no-tags --depth=1 origin "$base"
-            if git diff --name-only "$base" "$GITHUB_SHA" | python -c '
-          import sys
-          allowed = {
-              ".github/workflows/build-runpod-image.yml",
-              "pipeline/drive_store.py", "pipeline/stream_client.py",
-              "runpod/Dockerfile", "runpod/Dockerfile.perf-overlay",
-              "runpod/perf_overlay.py", "runpod/memory_only.py",
-              "runpod/queue_handler.py", "runpod/global_weights.py", "runpod/stream_worker.py", "runpod/server.py",
-              "tests/test_weight_loading_threads.py",
-              "tests/test_stream_transport.py", "tests/test_drive_transport.py",
-              "runpod/stage_geometry.py", "tests/test_stage_geometry.py",
-              "runpod/material_trace.py", "runpod/material_support.py", "tests/test_material_trace.py",
-              "runpod/texture_noise_probe.py", "tests/test_texture_noise_probe.py",
-              "runpod/texture_replay_capture.py", "tests/test_texture_replay_capture.py",
-              "runpod/texture_decoder_precision.py", "tests/test_texture_decoder_precision.py",
-              "tests/test_gpu_performance_next.py", "tests/test_perf_overlay.py",
-          }
-          changed = set(sys.stdin.read().splitlines())
-          unexpected = changed - allowed
-          if unexpected:
-              print("Full build required for:", sorted(unexpected), file=sys.stderr)
-              sys.exit(1)
-          '; then
-              recipe=runpod/Dockerfile.perf-overlay
-              cache_tag=buildcache-perf-overlay
-            fi
           fi
           echo "file=$recipe" >> "$GITHUB_OUTPUT"
           echo "cache_tag=$cache_tag" >> "$GITHUB_OUTPUT"

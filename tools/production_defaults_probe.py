@@ -1,4 +1,4 @@
-import os,sys,json,tempfile,types,subprocess
+import os,sys,json,tempfile,types,subprocess,shutil
 from pathlib import Path
 from unittest.mock import patch
 ROOT=Path(__file__).resolve().parents[1]
@@ -45,8 +45,9 @@ def main():
     else:raise AssertionError("unsupported native device accepted")
     start=(ROOT/"runpod/start.sh").read_text().replace("python -c 'import torch; from gpu_policy import validate_cuda; print(validate_cuda(torch))'","python -c 'import torch; from gpu_policy import validate_cuda; print(validate_cuda(torch))'\npython -c 'import torch; assert torch.cuda.get_device_capability(0)==(8,9), \"P27-P39 experimental image requires Ada SM89\"'")
     start=o.start_patch(patch_start(start))
-    with tempfile.NamedTemporaryFile(mode="w",suffix=".sh") as f:
-        f.write(start);f.flush();subprocess.run(["bash","-n",f.name],check=True)
+    # Avoid reopening a locked temporary file on Windows. Resolve Git Bash
+    # from PATH before Windows can select the WSL launcher in System32.
+    subprocess.run([shutil.which("bash") or "bash", "-n"], input=start.encode(), check=True)
     # Verify no production sampler wrapping, report or extra RNG draws,
     # even if a stale texture seed was supplied.
     import torch

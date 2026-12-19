@@ -58,8 +58,6 @@ Neither budget is guaranteed for every input; monitor and qualify actual hardwar
 5. On each GPU class compare GLB quality, actual resolution, memory profile and sampled device peak.
 6. Do not merge or deploy production until the GPU tests pass.
 
-For the restarted memory-only 48 GB experiment, see [baseline-memory-only.md](baseline-memory-only.md). Enable SPATIALA_MEMORY_ONLY=1 on the high-resolution test worker only. Leave it unset or 0 to use the restored baseline processing. Do not retain the old geometry, partition or chunk settings.
-
 ## Unity handoff
 
 Normal `generate.py` runs atomically copy the verified local `mesh.glb` into

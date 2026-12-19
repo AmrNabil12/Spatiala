@@ -1,8 +1,0 @@
-FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:5e59711960faae4d3d57d7f39ef87f5dc1ee810c3f7a57ae170c5e63ec12cb61
-WORKDIR /app
-COPY runpod/post_p4_overlay.py runpod/verified_weight_loader.py /tmp/post-p4/
-COPY tools/inference_runtime_patch.py tools/weight_loading_cpu_candidate.py tools/flex_forward_cpu_candidate.py tools/attention_storage_cpu_candidate.py tools/terminal_coords_cpu_candidate.py /tmp/post-p4/tools/
-COPY trellis2 /tmp/post-p4/trellis2
-RUN python /tmp/post-p4/post_p4_overlay.py && rm -rf /tmp/post-p4
-ARG SPATIALA_REVISION=unknown
-ENV SPATIALA_REVISION=${SPATIALA_REVISION}

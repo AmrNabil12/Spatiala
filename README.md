@@ -18,7 +18,10 @@ Copy-Item .env.example .env
 Fill in `.env` with your Gemini and RunPod credentials. Existing environment variables take precedence. Configure both endpoints if using both GPU tiers.
 
 ```powershell
-# Enhance the image, generate on the 24 GB endpoint, download without Unity.
+# Generate, download, open Unity and start hand tracking.
+python generate.py examples/chair.png
+
+# Download only.
 python generate.py --no-unity examples/chair.png
 
 # 1536 cascade on the 48 GB endpoint, using the original input for comparison.
@@ -27,7 +30,7 @@ python generate.py --no-enhance-2d --no-unity --pipeline-type 1536_cascade --dec
 
 Enhancement uses Gemini's image API and requires `GEMINI_API_KEY`. The original and enhanced inputs are saved beside the generated `mesh.glb` in `output/`. Use `--no-enhance-2d` to submit the original image. An enhancement failure stops generation so a run cannot silently use the wrong input. `GEMINI_IMAGE_MODEL` or `--gemini-model` selects the enhancement model.
 
-For viewing, set `UNITY_PROJECT_PATH` to your existing SpatialViewer Unity project and omit `--no-unity`. That project must implement the GLB watch-folder and UDP interfaces described in [the pipeline guide](spatiala-pipeline.md); the external Unity Editor project is not included here. `--no-gestures` disables webcam control. `--no-preview` hides the webcam preview.
+The included [Unity viewer](UnityViewer/README.md) opens automatically after generation or resume. Install Unity Editor 6000.6.10f1 and leave `UNITY_PROJECT_PATH` blank for this project. Once Unity confirms the requested GLB is displayed, the webcam bridge starts. Use `--no-gestures` to skip the bridge, `--no-preview` for tracking without a camera window, or `--no-unity` to skip both.
 
 ## RunPod deployment
 
@@ -38,9 +41,9 @@ ghcr.io/amrnabil12/spatiala-trellis2:latest
 ghcr.io/amrnabil12/spatiala-trellis2:sha-<full-commit-sha>
 ```
 
-Push runtime/application changes to `main`, or run the workflow manually. Build locally from the repository root with `docker build -f runpod/Dockerfile -t spatiala-trellis2 .`.
+Push runtime/application changes to `main`, or run the workflow manually. See [worker setup](runpod/README.md) for the production overlay and full build.
 
-Use the **48 GB queue for `1536_cascade`** and the **24 GB queue for other pipelines**. Configure `SPATIALA_RUNPOD_ENDPOINT_ID` and `SPATIALA_RUNPOD_1536_ENDPOINT_ID` locally with `RUNPOD_API_KEY` (or route-specific keys). Attach the same persistent network volume to both endpoints. See [two-queue setup](runpod/two-queue-deployment.md). Use a SHA-tagged test image and matching `commit_id`; GitHub Actions does not reconfigure RunPod.
+Use the **48 GB queue for `1536_cascade` or any 4096 texture request** and the **24 GB queue for other requests**. Configure `SPATIALA_RUNPOD_ENDPOINT_ID` and `SPATIALA_RUNPOD_1536_ENDPOINT_ID` locally with `RUNPOD_API_KEY` (or route-specific keys). Attach the same persistent network volume to both endpoints. See [two-queue setup](runpod/two-queue-deployment.md). Use a SHA-tagged test image and matching `commit_id`; GitHub Actions does not reconfigure RunPod.
 
 See [worker setup](runpod/README.md) for environment variables and API routes.
 
@@ -53,6 +56,7 @@ See [worker setup](runpod/README.md) for environment variables and API routes.
 | `trellis2/` | Microsoft's model, sampler, decoder and representation runtime |
 | `o-voxel/` | Upstream sparse voxel/export code and required Eigen headers |
 | `runpod/` | Worker API, Docker image, startup and deployment |
+| `UnityViewer/` | Unity 6 URP stage, automatic GLB loading and gesture receiver |
 | `hand_gesture_bridge.py` | MediaPipe webcam tracking and UDP view controls |
 | `trellis2_mcp.py` | Optional MCP tools for remote generation and health |
 | `tests/` | CPU tests with simulated provider and inference responses |
@@ -67,6 +71,6 @@ python -m pip install -r requirements-test.txt
 python -m unittest discover -s tests -q
 ```
 
-For a CPU-only Linux test environment, install `torch==2.7.1` from `https://download.pytorch.org/whl/cpu` before installing `requirements-test.txt`, as CI does. Tests cover serving, routing, image preparation and the upstream generation/export interface. A fingerprint check verifies all 109 retained runtime files against Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. The image releases finished mesh workspace buffers and the promoted LayerNorm input after their final reads; equivalence tests check geometry, normalization values and gradients. See the [OOM notes](runpod/OOM-investigation.md) for source hashes and GPU verification limits. Full generation, image quality and GPU memory usage are tested on RunPod; the automated suite makes no paid API calls.
+For a CPU-only Linux test environment, install `torch==2.7.1` from `https://download.pytorch.org/whl/cpu` before installing `requirements-test.txt`, as CI does. Tests cover serving, routing, image preparation and the upstream generation/export interface. A fingerprint check verifies all 109 retained runtime files against Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. The image releases finished mesh workspace buffers and the promoted LayerNorm input after their final reads; equivalence tests check geometry, normalization values and gradients. Full generation, image quality and GPU memory usage are tested on RunPod; the automated suite makes no paid API calls.
 
 See [third-party notices](THIRD_PARTY_NOTICES.md) for exact imported revisions and licensing. TRELLIS.2 uses the included Microsoft MIT license. Model weights and external dependencies retain their own terms.

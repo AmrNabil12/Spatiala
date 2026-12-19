@@ -50,7 +50,7 @@ The upstream runtime performs image conditioning and background removal, sparse-
 
 The checked-in runtime source matches Microsoft revision `75fbf0183001ed9876c8dbb35de6b68552ee08bd`. The image applies three source-hash-checked workspace changes: it releases finished neighbor-coordinate tensors before inference triangle construction, releases the promoted FP32 LayerNorm input before the output cast, and returns unused PyTorch cache to the driver immediately before native hole filling in low-VRAM mode. The model operations, precision, geometry calculations and ordering are preserved. Native CuMesh processing remains upstream; material support checking and padding are described below. All cascades retain the upstream token-budget default (`49152`), including adaptive reduction for the dedicated 1536 route. The worker logs the actual decoded resolution.
 
-The worker offers opt-in stage/memory profiling with `SPATIALA_MEM_PROFILE=1` and clears chained exception frames during failed-job recovery. These serving diagnostics leave the model source and default generation settings unchanged. See the [OOM integration notes](runpod/OOM-investigation.md) for capture and dedicated-worker replay instructions.
+The worker offers opt-in stage/memory profiling with `SPATIALA_MEM_PROFILE=1` and clears chained exception frames during failed-job recovery. These serving diagnostics leave the model source and default generation settings unchanged. See the [worker diagnostics](runpod/README.md#diagnostics) for capture and dedicated-worker replay instructions.
 
 ## 4. Export geometry and materials
 
@@ -64,7 +64,7 @@ GLB export uses a temporary file and atomic replacement. Completed results are d
 
 `pipeline/unity.py` atomically stages GLBs in `unity_export/`, writes `.open_request`, launches the configured Unity Editor project with `SpatialViewer.Editor.SpatialViewerAutoPlay.OpenAndPlay`, and waits for a `.model_loaded` acknowledgment before starting the gesture bridge.
 
-The Unity viewer project currently lives outside this repository. Configure `UNITY_PROJECT_PATH` and, if needed, `UNITY_EDITOR_PATH`. A fresh clone can generate models with `--no-unity`; viewing requires the existing viewer's GLB importer, watch-folder handling and matching UDP receiver. The default project location is `./UnityViewer` if no path is configured.
+The default project is [UnityViewer](UnityViewer/README.md). Override `UNITY_EDITOR_PATH` for nonstandard Unity installations. An external `UNITY_PROJECT_PATH` needs the matching viewer scripts and stage assets. Each request identifies the target project, absolute GLB path and a unique request ID. Only a matching confirmation starts tracking. An import error or a timeout leaves the downloaded GLB available for retry.
 
 `hand_gesture_bridge.py` uses MediaPipe and the laptop webcam to send JSON view-control packets to `127.0.0.1:5055`. It includes rotation, pan, two-hand zoom, axis selection and discrete controls. The gesture recognizer model downloads on first use into the ignored `weights/` directory. Gestures control the view and do not invoke generation or modify mesh topology.
 

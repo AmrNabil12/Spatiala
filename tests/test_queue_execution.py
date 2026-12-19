@@ -131,7 +131,7 @@ class QueueExecutionTests(unittest.TestCase):
                 Trellis2Settings(pipeline_type='1024_cascade', texture_size=4096, enhance_2d=False),
                 http_client=http, volume_store=self.volume)
             with patch('sys.argv', ['generate.py', str(self.image), '--pipeline-type', '1024_cascade',
-                       '--trellis-texture-size', '4096', '--no-enhance-2d', '--no-gestures',
+                       '--trellis-texture-size', '4096', '--no-enhance-2d', '--no-gestures', '--unity-project', str(self.root),
                        '--output-dir', str(self.root / 'output')]), \
                  patch('pipeline.trellis2_client.Trellis2RemoteReconstructor', return_value=reconstructor), \
                  patch.object(generate, 'UNITY_EXPORT_DIR', export), \

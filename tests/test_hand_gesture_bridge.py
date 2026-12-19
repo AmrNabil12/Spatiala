@@ -213,6 +213,15 @@ class TestGestureTracker(unittest.TestCase):
         self.assertEqual(p_after1["gesture"], "rotate")
         self.assertEqual(p_after1["rotY"], 0.0)
 
+    def test_hand_order_reversal_does_not_cause_half_turn(self):
+        tracker = GestureTracker(ema_alpha=1.0)
+        left = _shift_hand(_base_hand(), -.2, .01)
+        right = _shift_hand(_base_hand(), .2, -.01)
+        tracker.update([left, right], ts=1)
+        packet = tracker.update([right, left], ts=1.03)
+        self.assertEqual(packet["rotZ"], 0)
+        self.assertEqual(packet["zoomDelta"], 0)
+
     def test_missing_frame_grace_window(self) -> None:
         tracker = GestureTracker(dead_zone=0.001, ema_alpha=1.0, missing_grace_s=0.12)
         pinch = _base_hand()

@@ -91,14 +91,19 @@ def main() -> int:
         logging.info("  %-20s %s", r.name, r.glb_path)
 
     if not args.no_unity:
-        launch = open_in_unity(
-            results,
-            unity_path=args.unity_path,
-            project_path=args.unity_project,
-            export_dir=UNITY_EXPORT_DIR,
-            launch_gestures=not args.no_gestures,
-            no_preview=args.no_preview,
-        )
+        try:
+            launch = open_in_unity(
+                results,
+                unity_path=args.unity_path,
+                project_path=args.unity_project,
+                export_dir=UNITY_EXPORT_DIR,
+                launch_gestures=not args.no_gestures,
+                wait_for_load=not args.no_gestures,
+                no_preview=args.no_preview,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            logging.error("Model downloaded, but viewer startup failed: %s", exc)
+            return 1
         for staged_path in launch["staged"]:
             logging.info("Staged for Unity: %s", staged_path)
         if launch["unity_proc"] is not None:

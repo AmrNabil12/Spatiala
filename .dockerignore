@@ -6,6 +6,8 @@
 !o-voxel/**
 !pipeline/
 !pipeline/job_protocol.py
+!pipeline/drive_store.py
+!pipeline/stream_protocol.py
 !runpod/
 !runpod/**
 !LICENSE

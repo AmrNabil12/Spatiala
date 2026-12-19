@@ -1,8 +1,0 @@
-FROM ghcr.io/amrnabil12/spatiala-trellis2@sha256:cf2a6869937483534520d802f35131a668bb498ccdd4a131b442276278c2eecb
-WORKDIR /app
-COPY runpod/final_p26_overlay.py /tmp/p26/
-COPY runpod/qualified_fast_load.py tools/inference_runtime_patch.py tools/terminal_coords_cpu_candidate.py tools/residual_cpu_candidate.py tools/kv_storage_cpu_candidate.py /tmp/p26/tools/
-COPY trellis2/models/sc_vaes/sparse_unet_vae.py runpod/verified_weight_loader.py tools/inference_cpu_candidates.py /tmp/p26/source/
-RUN python /tmp/p26/final_p26_overlay.py && rm -rf /tmp/p26
-ARG SPATIALA_REVISION=unknown
-ENV SPATIALA_REVISION=${SPATIALA_REVISION}

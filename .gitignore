@@ -58,8 +58,20 @@ triton_cache/
 *.db
 *.sqlite*
 
-# The Unity viewer is configured separately
-UnityViewer/
+# Track only the standalone viewer, never its caches or per-user settings.
+UnityViewer/*
+!UnityViewer/README.md
+!UnityViewer/Assets/
+!UnityViewer/Packages/
+!UnityViewer/ProjectSettings/
+UnityViewer/ProjectSettings/*
+!UnityViewer/ProjectSettings/ProjectVersion.txt
+!UnityViewer/ProjectSettings/ProjectSettings.asset
+!UnityViewer/ProjectSettings/EditorSettings.asset
+!UnityViewer/ProjectSettings/EditorBuildSettings.asset
+!UnityViewer/ProjectSettings/GraphicsSettings.asset
+!UnityViewer/ProjectSettings/QualitySettings.asset
+!UnityViewer/ProjectSettings/URPProjectSettings.asset
 [Ll]ibrary/
 [Tt]emp/
 [Oo]bj/

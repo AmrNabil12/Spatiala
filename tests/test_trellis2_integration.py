@@ -412,7 +412,7 @@ class TestLocalClientAndIntegration(unittest.TestCase):
                 def _write_marker() -> None:
                     time.sleep(0.05)
                     (export_dir / ".model_loaded").write_text(
-                        json.dumps({"glb": str(export_dir / "saturo_hero.glb"), "loaded_at": time.time()}),
+                        json.dumps({**json.loads((export_dir / ".open_request").read_text()), "loaded_at": time.time()}),
                         encoding="utf-8",
                     )
 
@@ -420,6 +420,7 @@ class TestLocalClientAndIntegration(unittest.TestCase):
                 threading.Thread(target=_write_marker, daemon=True).start()
             elif cmd[1].endswith("hand_gesture_bridge.py"):
                 marker_written_before_gesture["ok"] = (export_dir / ".model_loaded").is_file()
+                (export_dir / ".gesture_bridge.pid").write_text("1002")
             return SimpleNamespace(pid=1000 + len(popen_calls))
 
         # Case 1: Unity closed -> stages GLB, writes .open_request, waits for Unity .model_loaded, then launches gesture bridge
@@ -449,6 +450,8 @@ class TestLocalClientAndIntegration(unittest.TestCase):
         self.assertIn("SpatialViewer.Editor.SpatialViewerAutoPlay.OpenAndPlay", unity_cmd)
         gesture_cmd, gesture_kwargs = popen_calls[1]
         self.assertTrue(gesture_cmd[1].endswith("hand_gesture_bridge.py"))
+        self.assertIn("--follow-unity", gesture_cmd)
+        self.assertIn(str(export_dir.resolve()), gesture_cmd)
         if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
             self.assertEqual(gesture_kwargs.get("creationflags"), subprocess.CREATE_NEW_CONSOLE)
 
@@ -458,8 +461,12 @@ class TestLocalClientAndIntegration(unittest.TestCase):
             json.dumps({"glb": str(staged_glb), "loaded_at": time.time() + 1.0}),
             encoding="utf-8",
         )
+        def confirm(*args, **kwargs):
+            (export_dir / ".model_loaded").write_text((export_dir / ".open_request").read_text())
+            return True
+
         popen_calls.clear()
-        with patch("pipeline.unity._is_unity_project_open", return_value=True), patch(
+        with patch("pipeline.unity._wait_for_unity_model_loaded", side_effect=confirm), patch("pipeline.unity._is_unity_project_open", return_value=True), patch(
             "pipeline.unity._is_pid_running", return_value=True
         ), patch("pipeline.unity.subprocess.Popen", side_effect=fake_popen):
             out2 = open_in_unity(
@@ -474,6 +481,42 @@ class TestLocalClientAndIntegration(unittest.TestCase):
         self.assertIsNone(out2["unity_proc"])
         self.assertIsNone(out2["gesture_proc"])
         self.assertEqual(popen_calls, [])
+
+    def test_stale_or_wrong_glb_cannot_start_bridge(self):
+        from pipeline.unity import open_in_unity, _wait_for_unity_model_loaded
+
+        source = self.root / "mesh.glb"
+        source.write_bytes(DUMMY_GLB_BYTES)
+        export = self.root / "export"
+        export.mkdir()
+        marker = export / ".model_loaded"
+        marker.write_text(json.dumps({"glb": str(source), "request_id": "current"}))
+        self.assertFalse(_wait_for_unity_model_loaded(export, export / source.name, "current", 0))
+        marker.write_text(json.dumps({"glb": str(export / source.name), "request_id": "previous"}))
+        result = Trellis2Result(name="mesh", glb_path=source, input_path=self.root / "photo.png")
+        with patch("pipeline.unity._is_unity_project_open", return_value=True), patch(
+            "pipeline.unity.start_gesture_bridge"
+        ) as start:
+            for gestures in (False, True):
+                with self.assertRaises(TimeoutError):
+                    open_in_unity([result], project_path=self.root, export_dir=export,
+                                  launch_gestures=gestures, wait_for_load=True, load_timeout=0)
+            start.assert_not_called()
+
+        (export / ".model_failed").write_text(json.dumps({
+            "glb": str(export / source.name), "request_id": "current", "error": "Import failed"
+        }))
+        with self.assertRaisesRegex(RuntimeError, "Import failed"):
+            _wait_for_unity_model_loaded(export, export / source.name, "current", 0)
+
+    def test_bridge_startup_failure_is_reported(self):
+        from pipeline.unity import start_gesture_bridge
+
+        with patch("pipeline.unity.subprocess.Popen") as spawn:
+            spawn.return_value.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "gesture_bridge.log"):
+                start_gesture_bridge(self.root, no_preview=True)
+            self.assertIn("--no-preview", spawn.call_args.args[0])
 
     def test_read_loaded_model_name_parses_marker(self) -> None:
         from hand_gesture_bridge import _read_loaded_model_name
