@@ -30,7 +30,7 @@ python generate.py --no-enhance-2d --no-unity --pipeline-type 1536_cascade --dec
 
 Enhancement uses Gemini's image API and requires `GEMINI_API_KEY`. The original and enhanced inputs are saved beside the generated `mesh.glb` in `output/`. Use `--no-enhance-2d` to submit the original image. An enhancement failure stops generation so a run cannot silently use the wrong input. `GEMINI_IMAGE_MODEL` or `--gemini-model` selects the enhancement model.
 
-The included [Unity viewer](UnityViewer/README.md) opens automatically after generation or resume. Install Unity Editor 6000.6.10f1 and leave `UNITY_PROJECT_PATH` blank for this project. Once Unity confirms the requested GLB is displayed, the webcam bridge starts. Use `--no-gestures` to skip the bridge, `--no-preview` for tracking without a camera window, or `--no-unity` to skip both.
+The included [Unity viewer](UnityViewer/README.md) opens automatically after generation or resume. Install Unity Editor 6000.6.10f1 and leave `UNITY_PROJECT_PATH` blank for this project. On Windows the first launch builds a full-screen player in the background. Double-click **SpatialViewer.pyw** to reopen the latest staged model. Once Unity shows the requested GLB, the webcam bridge starts without a preview or console. Click or point at X, Y or Z to change rotation axes. Press Esc to close the viewer and release the camera. Use `--no-gestures` to skip tracking or `--no-unity` to skip both.
 
 ## RunPod deployment
 

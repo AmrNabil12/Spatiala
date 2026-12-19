@@ -17,8 +17,12 @@ namespace SpatialViewer
         public double loaded_at;
         public string error;
         public bool gestures;
+        public bool standalone;
 
-        internal static string Project => Directory.GetParent(Application.dataPath).FullName;
+        // The standalone player lives under <project>/Build, one level deeper than Assets.
+        internal static string Project => Application.isEditor
+            ? Directory.GetParent(Application.dataPath).FullName
+            : Path.GetFullPath(Path.Combine(Application.dataPath, "..", ".."));
         internal static string ExportDirectory()
         {
             string config = Path.Combine(Project, "UserSettings", "SpatialViewerExport.txt");
@@ -34,7 +38,9 @@ namespace SpatialViewer
                 string path = Path.Combine(directory, ".open_request");
                 if (!File.Exists(path)) return null;
                 var request = JsonUtility.FromJson<ViewerRequest>(File.ReadAllText(path));
-                if (request == null || string.IsNullOrWhiteSpace(request.request_id) ||
+                bool runningAsPlayer = !Application.isEditor;
+                if (request == null || request.standalone != runningAsPlayer ||
+                    string.IsNullOrWhiteSpace(request.request_id) ||
                     !string.Equals(request.project, Project, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(Path.GetDirectoryName(request.glb), directory, StringComparison.OrdinalIgnoreCase) ||
                     !request.glb.EndsWith(".glb", StringComparison.OrdinalIgnoreCase))
@@ -70,6 +76,7 @@ namespace SpatialViewer
 
         public string CurrentModelPath { get; private set; }
 
+        private FileStream _playerLock;
         private GalacticStage _stage;
         private FileSystemWatcher _watcher;
         private readonly ConcurrentQueue<string> _pendingFiles = new ConcurrentQueue<string>();
@@ -81,6 +88,11 @@ namespace SpatialViewer
 
         private void Awake()
         {
+#if UNITY_STANDALONE_WIN && !UNITY_EDITOR
+            _playerLock = File.Open(Path.Combine(ViewerRequest.Project, "Build", "SpatialViewer.lock"),
+                                    FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            Screen.SetResolution(Display.main.systemWidth, Display.main.systemHeight, FullScreenMode.FullScreenWindow);
+#endif
             _stage = gameObject.AddComponent<GalacticStage>();
             if (modelRoot == null)
             {
@@ -336,6 +348,7 @@ namespace SpatialViewer
 
         private void OnDestroy()
         {
+            _playerLock?.Dispose();
             _currentImport?.Dispose();
             if (_watcher != null)
             {

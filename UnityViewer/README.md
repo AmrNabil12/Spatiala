@@ -1,8 +1,8 @@
 # Galactic stage for SpatialViewer
 
-Run `python generate.py examples/chair.png` from the repository root to generate and view a new model. To open a file you already downloaded without a new RunPod job, run `python hand_gesture_bridge.py --glb "path/to/mesh.glb"`. Both commands use the installed Unity Editor and local webcam. The first launch may take several minutes while Unity imports the project and MediaPipe downloads its model.
+On Windows, double-click **SpatialViewer.pyw** at the repository root to open the newest GLB in `unity_export/`. You can also drop a GLB onto the launcher or run `python hand_gesture_bridge.py --glb "path/to/mesh.glb"`. To generate and open a new model, run `python generate.py examples/chair.png`. The viewer opens in one borderless full-screen window. Opening another model reuses that window.
 
-For manual use, open `Assets/Scenes/SpatialViewer.unity` and press Play. The stage builds at runtime around the latest GLB in the viewer's watch folder. It also works with the pipeline's existing automatic launch and hot reload. The viewer needs a MainCamera, a directional light, Unity 6000.6, URP with HDR and additional lights, glTFast, and the Input System.
+The first Windows launch builds a standalone player using Unity 6000.6.10f1. Shader compilation can take several minutes. The build is cached in `UnityViewer/Build/` and refreshed when project assets, packages or settings change. The local webcam starts after the model loads. The first run downloads the MediaPipe gesture model. No webcam preview or separate terminal opens. Use `--no-gestures` with generation to skip tracking.
 
 | Control | Action |
 | --- | --- |
@@ -12,18 +12,21 @@ For manual use, open `Assets/Scenes/SpatialViewer.unity` and press Play. The sta
 | Space | Toggle turntable |
 | Left or right arrow | Switch GLBs and reframe |
 | R | Return to the starting pose and camera |
-| H | Show or hide the gesture diagnostics and rotation axes |
-| F12 | Save a PNG at twice the Game view resolution. Unity logs its path in the Console. |
+| X, Y and Z buttons | Click or point and hold to enable or disable each rotation axis. A lit underline means enabled. |
+| H | Show or hide diagnostics |
+| Esc or Alt+F4 | Close the player and release the webcam |
+| F12 | Save a clean PNG at twice the viewer resolution under %USERPROFILE%\AppData\LocalLow\Spatiala\SpatialViewer. |
 
 The scene starts with diagnostics hidden. Leave them hidden for clean captures. The watcher assumes a +Z-facing GLB. For models facing −Z, clear **Faces Positive Z** on the SpatialViewer object's **Glb Folder Watcher** component and reload.
 
 ## Hand tracking
 
-Pinch and move to rotate, make a V to pan, or spread and twist two hands to zoom and roll. Hold a thumbs-up to toggle spin, a thumbs-down for precision, or the I-love-you sign to reset. Point at the X, Y or Z checkboxes to constrain rotation. Press Q or Escape in the preview to stop the bridge. An automatically launched bridge releases the camera after ten seconds without viewer replies.
+Pinch and move to rotate, make a V to pan, or spread and twist two hands to zoom and roll. Hold a thumbs-up to toggle spin, a thumbs-down for precision, or the I-love-you sign to reset. Raise one index finger and guide the on-screen ring onto X, Y or Z. Hold for 0.38 seconds, then move off the button before selecting it again. The other axes stay unchanged. The bridge exits when the viewer closes and also stops if the viewer stops responding for two seconds.
 
 ## Launch troubleshooting
 
 - Use Unity Editor 6000.6.10f1. The bundled project uses URP, glTFast and the Input System. If Unity Hub installed the editor outside the usual Windows location, set `UNITY_EDITOR_PATH` in your local `.env`.
-- For an external viewer, use the same `Assets/Scripts`, `Assets/GalacticStage` and matching scene. The client writes a local watch path in that project's `UserSettings` directory.
+- If the project is already open and a build is needed, select **SpatialViewer > Build Windows Player** in Unity. For development, open `Assets/Scenes/SpatialViewer.unity` and press Play. The Editor keeps its own panes. The automatic Windows launcher uses the standalone player.
+- For an external viewer, use the same `Assets/Scripts`, `Assets/GalacticStage` and matching scene. Older projects without `SpatialViewerBuild.cs` and non-Windows platforms use Editor Play mode. The client writes a local watch path in that project's `UserSettings` directory.
 - Save changes in other scenes before switching. Stop unrelated Play Mode sessions using UDP 5055. The viewer accepts packets from the local machine only.
-- If launch fails, check the Unity Console and `unity_export/gesture_bridge.log`. Check camera access and close other apps using the webcam. Retry with an existing GLB to avoid another generation charge.
+- If launch fails, check `UnityViewer/Logs/player-build.log`, the Unity player log and `unity_export/gesture_bridge.log`. Check camera access and close other apps using the webcam. Retry with an existing GLB to avoid another generation charge.

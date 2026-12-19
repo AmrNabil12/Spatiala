@@ -52,6 +52,9 @@ def stage_glb_for_unity(
 
         name = safe_name(getattr(result, "name", None) or src.stem)
         dest = export_dir / f"{name}.glb"
+        if src.resolve() == dest.resolve():
+            staged.append(dest)
+            continue
         tmp = export_dir / f".{name}.{uuid.uuid4().hex}.tmp"
         try:
             shutil.copyfile(src, tmp)
@@ -109,12 +112,59 @@ def _is_pid_running(pid: int) -> bool:
         return False
 
 
+def _background_options() -> dict:
+    # Do not attach a console or inherit pipes from the generation process.
+    options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return options
+
+
+def _player_running(project: Path) -> bool:
+    # The player holds this file exclusively. A crash releases the handle.
+    try:
+        with (project / "Build" / "SpatialViewer.lock").open("rb"):
+            return False
+    except PermissionError:
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _ensure_player(project: Path, unity_path: str | None) -> Path:
+    """Build once, then reuse the player until Unity sources change."""
+    player = project / "Build" / "SpatialViewer.exe"
+    data = player.parent / "SpatialViewer_Data" / "globalgamemanagers"
+    stamp = player.with_suffix(".built")
+    if player.is_file() and data.is_file() and stamp.is_file():
+        built = stamp.stat().st_mtime_ns
+        if all(path.stat().st_mtime_ns <= built
+               for folder in ("Assets", "Packages", "ProjectSettings")
+               for path in (project / folder).rglob("*") if path.is_file()):
+            return player
+    if _is_unity_project_open(project):
+        raise RuntimeError("Save and close the Unity project for its first player build, "
+                           "or select SpatialViewer > Build Windows Player in the Editor.")
+    log = project / "Logs" / "player-build.log"
+    log.parent.mkdir(exist_ok=True)
+    logger.info("Building full-screen SpatialViewer in the background. Log: %s", log)
+    result = subprocess.run([
+        str(find_unity_editor(unity_path)), "-batchmode", "-quit", "-projectPath", str(project),
+        "-buildTarget", "Win64", "-executeMethod", "SpatialViewer.Editor.SpatialViewerBuild.BuildWindows",
+        "-logFile", str(log),
+    ], **_background_options())
+    if result.returncode or not player.is_file() or not data.is_file():
+        raise RuntimeError(f"Unity could not build SpatialViewer. See {log}")
+    return player
+
+
 def start_gesture_bridge(
     export_dir: Path = UNITY_EXPORT_DIR,
     udp_host: str = "127.0.0.1",
     udp_port: int = 5055,
-    no_preview: bool = False,
-    follow_unity: bool = False,
+    no_preview: bool = True,
+    follow_unity: bool = True,
+    camera: int = 0,
 ) -> subprocess.Popen | None:
     """Start hand_gesture_bridge.py unless an instance is already running."""
     export_dir = Path(export_dir)
@@ -144,14 +194,14 @@ def start_gesture_bridge(
         "--export-dir",
         str(export_dir.resolve()),
     ]
+    cmd.append("--worker")
     if follow_unity:
         cmd.append("--follow-unity")
-    if no_preview:
-        cmd.append("--no-preview")
+    # Kept as a CLI/API compatibility flag. The viewer always owns the UI.
+    cmd.extend(["--no-preview", "--camera", str(camera)])
 
-    popen_kwargs: dict = {"cwd": str(PROJECT_DIR)}
-    if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+    popen_kwargs = _background_options()
+    popen_kwargs["cwd"] = str(PROJECT_DIR)
 
     logger.info("Launching hand-gesture bridge: %s", " ".join(cmd))
     proc = subprocess.Popen(cmd, **popen_kwargs)
@@ -173,6 +223,7 @@ def _wait_for_unity_model_loaded(
     request_id: str,
     timeout_seconds: float = 90.0,
     poll_interval: float = 0.4,
+    player: subprocess.Popen | None = None,
 ) -> bool:
     """Wait until GlbFolderWatcher writes .model_loaded confirming expected_glb is displayed."""
     markers = (export_dir / ".model_loaded", export_dir / ".model_failed")
@@ -193,6 +244,8 @@ def _wait_for_unity_model_loaded(
             except (OSError, ValueError, KeyError, TypeError):
                 pass
 
+        if player is not None and player.poll() is not None:
+            raise RuntimeError("SpatialViewer closed before the requested model loaded.")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
@@ -214,9 +267,12 @@ def open_in_unity(
     project_path: Path | str = DEFAULT_UNITY_PROJECT,
     export_dir: Path = UNITY_EXPORT_DIR,
     launch_gestures: bool = True,
-    no_preview: bool = False,
+    no_preview: bool = True,
     wait_for_load: bool = True,
     load_timeout: float = 240.0,
+    camera: int = 0,
+    udp_host: str = "127.0.0.1",
+    udp_port: int = 5055,
 ) -> dict:
     """Stage .glb output for Unity, open & load it in Unity, then start gesture control."""
     if not results:
@@ -235,9 +291,10 @@ def open_in_unity(
 
     open_req = export_dir / ".open_request"
     unity_proc: subprocess.Popen | None = None
-    already_open = _is_unity_project_open(project)
+    standalone = os.name == "nt" and (project / "Assets/Scripts/SpatialViewerBuild.cs").is_file()
+    already_open = _player_running(project) if standalone else _is_unity_project_open(project)
     if not already_open:
-        unity_exe = find_unity_editor(unity_path)
+        unity_exe = _ensure_player(project, unity_path) if standalone else find_unity_editor(unity_path)
 
     # External projects and custom export directories need the same watch
     # path as the client. Keep machine-specific paths out of Unity assets.
@@ -248,11 +305,15 @@ def open_in_unity(
     _atomic_text(open_req, json.dumps({
         "request_id": request_id,
         "gestures": launch_gestures,
+        "standalone": standalone,
         "project": str(project),
         "glb": str(staged[-1].resolve()),
     }, ensure_ascii=False))
 
-    if not already_open:
+    if standalone and not already_open:
+        unity_proc = subprocess.Popen([str(unity_exe), "-screen-fullscreen", "1", "-window-mode", "borderless"])
+        logger.info("Started SpatialViewer (PID %d)", unity_proc.pid)
+    elif not already_open:
         unity_proc = subprocess.Popen(
             [
                 str(unity_exe),
@@ -264,7 +325,7 @@ def open_in_unity(
         )
         logger.info("Started Unity Editor (PID %d) for project %s", unity_proc.pid, project)
     else:
-        logger.info("Unity Editor is already open; staged %s for hot-load.", staged[-1].name)
+        logger.info("Unity viewer is already open; staged %s for hot-load.", staged[-1].name)
 
     model_loaded = False
     if wait_for_load or launch_gestures:
@@ -274,6 +335,7 @@ def open_in_unity(
             staged[-1],
             request_id=request_id,
             timeout_seconds=load_timeout,
+            player=unity_proc if standalone else None,
         )
         if not model_loaded:
             raise TimeoutError(
@@ -284,7 +346,10 @@ def open_in_unity(
 
     gesture_proc: subprocess.Popen | None = None
     if launch_gestures:
-        gesture_proc = start_gesture_bridge(export_dir=export_dir, no_preview=no_preview, follow_unity=True)
+        gesture_proc = start_gesture_bridge(
+            export_dir=export_dir, no_preview=no_preview, follow_unity=True,
+            camera=camera, udp_host=udp_host, udp_port=udp_port,
+        )
         if gesture_proc is not None:
             logger.info("Started hand-gesture bridge (PID %d)", gesture_proc.pid)
 

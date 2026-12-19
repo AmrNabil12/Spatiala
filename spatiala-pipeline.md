@@ -62,13 +62,13 @@ GLB export uses a temporary file and atomic replacement. Completed results are d
 
 ## 5. View and control the model
 
-`pipeline/unity.py` atomically stages GLBs in `unity_export/`, writes `.open_request`, launches the configured Unity Editor project with `SpatialViewer.Editor.SpatialViewerAutoPlay.OpenAndPlay`, and waits for a `.model_loaded` acknowledgment before starting the gesture bridge.
+`pipeline/unity.py` atomically stages GLBs in `unity_export/`, writes `.open_request`, launches or reuses the full-screen Windows player (with an Editor fallback for older projects), and waits for a `.model_loaded` acknowledgment before starting the gesture bridge.
 
 The default project is [UnityViewer](UnityViewer/README.md). Override `UNITY_EDITOR_PATH` for nonstandard Unity installations. An external `UNITY_PROJECT_PATH` needs the matching viewer scripts and stage assets. Each request identifies the target project, absolute GLB path and a unique request ID. Only a matching confirmation starts tracking. An import error or a timeout leaves the downloaded GLB available for retry.
 
 `hand_gesture_bridge.py` uses MediaPipe and the laptop webcam to send JSON view-control packets to `127.0.0.1:5055`. It includes rotation, pan, two-hand zoom, axis selection and discrete controls. The gesture recognizer model downloads on first use into the ignored `weights/` directory. Gestures control the view and do not invoke generation or modify mesh topology.
 
-Use `--no-gestures` to open Unity without the bridge and `--no-preview` to hide its camera window. Use `--no-unity` to generate/download only.
+The viewer draws axis controls and sends their current bounds and selection to the background tracker. Closing the viewer releases the webcam. Use `--no-gestures` to open Unity without the bridge. Use `--no-unity` to generate/download only.
 
 ## Setup and deployment
 

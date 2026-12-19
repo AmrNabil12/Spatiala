@@ -26,6 +26,10 @@ namespace SpatialViewer
         public bool axisY = true;
         public bool axisZ = true;
         public int axesVersion;
+        public int viewerRevision;
+        public bool pointing;
+        public float pointX, pointY, hoverProgress;
+        public string hoverAxis;
         public bool precision;
         public bool turntable;
         public float confidence;
@@ -91,10 +95,12 @@ namespace SpatialViewer
         private string _activeGesture = "idle";
         private bool _precisionMode;
         private bool _turntableActive;
-        private bool _allowRotX = true;
-        private bool _allowRotY = true;
-        private bool _allowRotZ = true;
-        private int _lastAxesVersion = -1;
+        private readonly RotationAxes _axes = new RotationAxes();
+        private bool _allowRotX => _axes.X;
+        private bool _allowRotY => _axes.Y;
+        private bool _allowRotZ => _axes.Z;
+        private bool _axisClick;
+        private volatile IPEndPoint _lastPeer;
 
         private void Start()
         {
@@ -112,6 +118,7 @@ namespace SpatialViewer
                 _desiredScale = target.localScale.x;
             }
 
+            _axes.Layout();
             StartUdpListener();
         }
 
@@ -122,6 +129,7 @@ namespace SpatialViewer
             if (target == null)
                 return;
 
+            _axes.Layout();
             while (_incomingJson.TryDequeue(out var json))
             {
                 GesturePacket packet;
@@ -141,16 +149,7 @@ namespace SpatialViewer
                 _activeGesture = packet.gesture ?? "idle";
                 _precisionMode = packet.precision;
 
-                if (_lastAxesVersion < 0 || packet.axesVersion != _lastAxesVersion)
-                {
-                    _allowRotX = packet.axisX;
-                    _allowRotY = packet.axisY;
-                    _allowRotZ = packet.axisZ;
-                    _lastAxesVersion = packet.axesVersion;
-                    if (!_allowRotX) _angularVelX = 0f;
-                    if (!_allowRotY) _angularVelY = 0f;
-                    if (!_allowRotZ) _angularVelZ = 0f;
-                }
+                _axes.Receive(packet);
 
                 if (_activeGesture == "reset")
                 {
@@ -265,6 +264,9 @@ namespace SpatialViewer
                 HandleMouseFallback();
             }
 
+            if (!_allowRotX) _angularVelX = 0f;
+            if (!_allowRotY) _angularVelY = 0f;
+            if (!_allowRotZ) _angularVelZ = 0f;
             if (_turntableActive && _allowRotY)
             {
                 float spinSpeed = _precisionMode ? turntableSpeed * mousePrecisionMultiplier : turntableSpeed;
@@ -307,7 +309,6 @@ namespace SpatialViewer
         public void ResetPose()
         {
             while (_incomingJson.TryDequeue(out _)) { }
-            _lastAxesVersion = -1;
             _precisionMode = false;
             _desiredRotation = Quaternion.identity;
             _desiredPosition = Vector3.zero;
@@ -351,7 +352,9 @@ namespace SpatialViewer
             var mouse = Mouse.current;
             if (mouse != null)
             {
-                if (mouse.leftButton.isPressed && (!_showDiagnostics || mouse.position.ReadValue().y < Screen.height - 120f))
+                if (mouse.leftButton.wasPressedThisFrame)
+                    _axisClick = _axes.Click(mouse.position.ReadValue());
+                if (mouse.leftButton.isPressed && !_axisClick)
                 {
                     _turntableActive = false;
                     ApplyMouseDragRotation(mouse.delta.ReadValue(), sens);
@@ -368,6 +371,7 @@ namespace SpatialViewer
             var kb = Keyboard.current;
             if (kb != null)
             {
+                if (kb.escapeKey.wasPressedThisFrame) ExitViewer();
                 if (kb.hKey.wasPressedThisFrame) _showDiagnostics = !_showDiagnostics;
                 if (kb.rKey.wasPressedThisFrame)
                 {
@@ -399,14 +403,17 @@ namespace SpatialViewer
             }
 #elif ENABLE_LEGACY_INPUT_MANAGER
             if (Input.GetMouseButtonDown(0))
+            {
                 _lastMousePos = Input.mousePosition;
+                _axisClick = _axes.Click(_lastMousePos);
+            }
 
             if (Input.GetMouseButton(0))
             {
                 _turntableActive = false;
                 Vector3 delta = Input.mousePosition - _lastMousePos;
                 _lastMousePos = Input.mousePosition;
-                if (!_showDiagnostics || Input.mousePosition.y < Screen.height - 120f)
+                if (!_axisClick)
                 {
                     ApplyMouseDragRotation(new Vector2(delta.x, delta.y), sens);
                 }
@@ -418,6 +425,7 @@ namespace SpatialViewer
                 _desiredScale = Mathf.Clamp(_desiredScale + scroll * mouseZoomSpeed * sens, minScale, maxScale);
             }
 
+            if (Input.GetKeyDown(KeyCode.Escape)) ExitViewer();
             if (Input.GetKeyDown(KeyCode.H)) _showDiagnostics = !_showDiagnostics;
             if (Input.GetKeyDown(KeyCode.R))
             {
@@ -449,8 +457,21 @@ namespace SpatialViewer
 #endif
         }
 
+        private static void ExitViewer()
+        {
+#if UNITY_EDITOR
+            UnityEditor.EditorApplication.ExitPlaymode();
+#else
+            Application.Quit();
+#endif
+        }
+
         private void OnGUI()
         {
+#if ENABLE_INPUT_SYSTEM
+            if (Keyboard.current != null && Keyboard.current.f12Key.wasPressedThisFrame) return;
+#endif
+            _axes.Draw();
             if (!_showDiagnostics) return;
             var style = new GUIStyle(GUI.skin.box)
             {
@@ -476,28 +497,7 @@ namespace SpatialViewer
             string udpPart = !_udpBound
                 ? "UDP BIND FAILED"
                 : (_receivedPackets == 0 ? $"UDP :{udpPort} (waiting...)" : $"UDP :{udpPort} ({_receivedPackets} pkts)");
-            GUI.Box(new Rect(14, 14, 560, 52), $"{modelPart} | {gesturePart}\n{udpPart}", style);
-
-            GUI.Box(new Rect(14, 72, 260, 32), string.Empty);
-            GUI.Label(new Rect(24, 78, 92, 20), "Rotate Axes:");
-            bool nextX = GUI.Toggle(new Rect(120, 78, 42, 20), _allowRotX, " X");
-            bool nextY = GUI.Toggle(new Rect(170, 78, 42, 20), _allowRotY, " Y");
-            bool nextZ = GUI.Toggle(new Rect(220, 78, 42, 20), _allowRotZ, " Z");
-            if (nextX != _allowRotX)
-            {
-                _allowRotX = nextX;
-                if (!_allowRotX) _angularVelX = 0f;
-            }
-            if (nextY != _allowRotY)
-            {
-                _allowRotY = nextY;
-                if (!_allowRotY) _angularVelY = 0f;
-            }
-            if (nextZ != _allowRotZ)
-            {
-                _allowRotZ = nextZ;
-                if (!_allowRotZ) _angularVelZ = 0f;
-            }
+            GUI.Box(new Rect(14, Screen.height - 66, 560, 52), $"{modelPart} | {gesturePart}\n{udpPart}", style);
         }
 
         private void StartUdpListener()
@@ -522,7 +522,6 @@ namespace SpatialViewer
 
         private void ListenLoop()
         {
-            var ack = Encoding.ASCII.GetBytes("SpatialViewer");
             var remote = new IPEndPoint(IPAddress.Loopback, 0);
             while (_running)
             {
@@ -530,6 +529,8 @@ namespace SpatialViewer
                 {
                     byte[] data = _udpClient.Receive(ref remote);
                     if (data.Length > 2048) continue;
+                    _lastPeer = remote;
+                    byte[] ack = _axes.Reply;
                     _udpClient.Send(ack, ack.Length, remote);
                     while (_incomingJson.Count >= 30) _incomingJson.TryDequeue(out _);
                     string json = Encoding.UTF8.GetString(data);
@@ -556,6 +557,13 @@ namespace SpatialViewer
         private void OnDestroy()
         {
             _running = false;
+            var peer = _lastPeer;
+            if (peer != null)
+            {
+                var goodbye = Encoding.ASCII.GetBytes("SpatialViewer:closed");
+                try { _udpClient.Send(goodbye, goodbye.Length, peer); }
+                catch (SocketException) { } // The bridge also has a heartbeat timeout.
+            }
             try
             {
                 _udpClient?.Close();

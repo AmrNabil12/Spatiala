@@ -40,30 +40,6 @@ AXIS_BOXES: dict[str, tuple[float, float, float, float]] = {
     "Z": (0.24, 0.11, 0.34, 0.19),
 }
 
-AXIS_COLORS_RGB: dict[str, tuple[int, int, int]] = {
-    "X": (255, 95, 95),
-    "Y": (80, 235, 130),
-    "Z": (95, 165, 255),
-}
-
-
-def _hit_test_axis(x: float, y: float) -> str | None:
-    """Return 'X', 'Y', or 'Z' if normalized point (x, y) lies inside its checkbox card."""
-    for axis, (x1, y1, x2, y2) in AXIS_BOXES.items():
-        if x1 <= x <= x2 and y1 <= y <= y2:
-            return axis
-    return None
-
-# MediaPipe 21-point hand skeleton connections for preview overlay
-HAND_CONNECTIONS = (
-    (0, 1), (1, 2), (2, 3), (3, 4),
-    (0, 5), (5, 6), (6, 7), (7, 8),
-    (5, 9), (9, 10), (10, 11), (11, 12),
-    (9, 13), (13, 14), (14, 15), (15, 16),
-    (13, 17), (17, 18), (18, 19), (19, 20),
-    (0, 17),
-)
-
 
 @dataclass
 class Landmark:
@@ -202,6 +178,9 @@ class GestureTracker:
         self.turntable = False
         self.axes: dict[str, bool] = {"X": True, "Y": True, "Z": True}
         self.axes_version: int = 0
+        self.viewer_revision = -1
+        self.axis_boxes = AXIS_BOXES
+        self.pointer: Landmark | None = None
         self.hover_axis: str | None = None
         self.hover_progress: float = 0.0
         self.last_toggled_axis: tuple[str, float] | None = None
@@ -267,6 +246,28 @@ class GestureTracker:
     def _filter_val(self, filt: OneEuroFilter, val: float, ts: float) -> float:
         return val if self._bypass_filter else filt.filter(val, ts)
 
+    def accept_viewer_reply(self, reply: bytes) -> bool:
+        """Use the rendered Unity button bounds and pick up mouse changes once."""
+        if reply == b"SpatialViewer":  # Older editor receiver
+            return True
+        try:
+            tag, revision, mask, x, y, w, h, step = reply.split(b"|")
+            if tag != b"SpatialViewer":
+                return False
+            revision, mask = int(revision), int(mask)
+            x, y, w, h, step = map(float, (x, y, w, h, step))
+        except ValueError:
+            return False
+        if revision > self.viewer_revision:
+            self.viewer_revision = revision
+            self.axes = {axis: bool(mask & (1 << i)) for i, axis in enumerate("XYZ")}
+            self._clear_checkbox_hover()
+            self.axis_boxes = {
+                axis: (x + i * step, y, x + i * step + w, y + h)
+                for i, axis in enumerate("XYZ")
+            }
+        return True
+
     def update(
         self,
         hands: Sequence[Sequence[Landmark]],
@@ -274,6 +275,7 @@ class GestureTracker:
         world_hands: Sequence[Sequence[Landmark]] | None = None,
         canned_gestures: Sequence[tuple[str, float]] | None = None,
     ) -> dict:
+        self.pointer = None
         now = time.time() if ts is None else float(ts)
         raw_gesture = "None"
         confidence = 0.0
@@ -508,7 +510,15 @@ class GestureTracker:
             and is_pointing_up
             and not is_victory
         ):
-            hit = _hit_test_axis(lm[8].x, lm[8].y)
+            self.pointer = lm[8]
+            if self.viewer_revision >= 0:
+                # Reach the corners without losing the hand at the webcam edge.
+                self.pointer = Landmark(
+                    min(1.0, max(0.0, (lm[8].x - .15) / .70)),
+                    min(1.0, max(0.0, (lm[8].y - .10) / .80)),
+                )
+            hit = next((axis for axis, (left, top, right, bottom) in self.axis_boxes.items()
+                        if left <= self.pointer.x <= right and top <= self.pointer.y <= bottom), None)
             if hit is not None:
                 self._reset_motion_anchors()
                 self._active_mode = "idle"
@@ -532,7 +542,6 @@ class GestureTracker:
                     self._latched_axis = hit
                     self.last_toggled_axis = (hit, now)
                     self.hover_progress = 1.0
-                    self._action_guard_until = now + 0.15
                     return self._packet("toggle_axis", ts=now, confidence=confidence, raw_gesture=f"Axis_{hit}")
                 return self._packet("idle", ts=now, confidence=confidence, raw_gesture=raw_gesture)
         self._clear_checkbox_hover()
@@ -674,6 +683,12 @@ class GestureTracker:
             "axisY": self.axes["Y"],
             "axisZ": self.axes["Z"],
             "axesVersion": self.axes_version,
+            "viewerRevision": self.viewer_revision,
+            "pointing": self.pointer is not None,
+            "pointX": round(self.pointer.x, 5) if self.pointer else 0,
+            "pointY": round(self.pointer.y, 5) if self.pointer else 0,
+            "hoverAxis": self.hover_axis or "",
+            "hoverProgress": round(self.hover_progress, 3),
             "precision": self.precision,
             "turntable": self.turntable,
             "confidence": round(confidence, 2),
@@ -724,77 +739,6 @@ def _log_error(exc: BaseException, log_file: Path = LOG_FILE) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def _draw_hands(frame, hand_landmarks_list, is_rgb: bool = False) -> None:
-    import cv2
-
-    line_color = (255, 210, 0) if is_rgb else (0, 210, 255)
-    h, w = frame.shape[:2]
-    for hand in hand_landmarks_list:
-        pts = [(int(p.x * w), int(p.y * h)) for p in hand]
-        for a, b in HAND_CONNECTIONS:
-            cv2.line(frame, pts[a], pts[b], line_color, 2)
-        for px, py in pts:
-            cv2.circle(frame, (px, py), 4, (255, 255, 255), -1)
-
-
-def _draw_axis_checkboxes(rgb, tracker: GestureTracker, hands: Sequence[Sequence[Landmark]], now_ts: float) -> None:
-    """Render compact horizontal X/Y/Z axis checkboxes and an index-finger cursor on the RGB frame."""
-    import cv2
-
-    h, w = rgb.shape[:2]
-
-    for axis, (x1, y1, x2, y2) in AXIS_BOXES.items():
-        px1, py1, px2, py2 = int(x1 * w), int(y1 * h), int(x2 * w), int(y2 * h)
-        checked = tracker.axes[axis]
-        hovering = tracker.hover_axis == axis
-        recently_toggled = (
-            tracker.last_toggled_axis is not None
-            and tracker.last_toggled_axis[0] == axis
-            and (now_ts - tracker.last_toggled_axis[1]) <= 0.35
-        )
-        base_col = AXIS_COLORS_RGB[axis]
-        bg_col = (34, 40, 48) if checked else (20, 22, 26)
-        border_col = (255, 235, 110) if (hovering or recently_toggled) else (base_col if checked else (95, 100, 110))
-        cv2.rectangle(rgb, (px1, py1), (px2, py2), bg_col, -1)
-        cv2.rectangle(rgb, (px1, py1), (px2, py2), border_col, 2)
-
-        # Checkbox square on the left of the compact horizontal card
-        box_sz = max(14, int((py2 - py1) * 0.52))
-        bx1 = px1 + 7
-        by1 = (py1 + py2 - box_sz) // 2
-        bx2, by2 = bx1 + box_sz, by1 + box_sz
-        if checked:
-            cv2.rectangle(rgb, (bx1, by1), (bx2, by2), base_col, -1)
-            p_a = (bx1 + int(box_sz * 0.20), by1 + int(box_sz * 0.52))
-            p_b = (bx1 + int(box_sz * 0.44), by1 + int(box_sz * 0.78))
-            p_c = (bx1 + int(box_sz * 0.84), by1 + int(box_sz * 0.24))
-            cv2.line(rgb, p_a, p_b, (15, 18, 22), 2)
-            cv2.line(rgb, p_b, p_c, (15, 18, 22), 2)
-        else:
-            cv2.rectangle(rgb, (bx1, by1), (bx2, by2), (130, 135, 145), 2)
-
-        label_col = (245, 248, 252) if checked else (130, 135, 145)
-        cv2.putText(
-            rgb,
-            axis,
-            (bx2 + 8, by2 - 2),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.58,
-            label_col,
-            2,
-        )
-
-        if hovering and tracker.hover_progress > 0.0:
-            fill_w = max(2, int((px2 - px1 - 4) * min(1.0, tracker.hover_progress)))
-            cv2.rectangle(rgb, (px1 + 2, py2 - 4), (px1 + 2 + fill_w, py2 - 1), (255, 235, 110), -1)
-
-    if hands and hands[0][8].x <= 0.42 and hands[0][8].y <= 0.28:
-        fx, fy = int(hands[0][8].x * w), int(hands[0][8].y * h)
-        cursor_col = (255, 235, 110) if tracker.hover_axis else (100, 255, 220)
-        cv2.circle(rgb, (fx, fy), 8, cursor_col, 2)
-        cv2.circle(rgb, (fx, fy), 2, (255, 255, 255), -1)
-
-
 def _open_camera(camera_index: int):
     import cv2
 
@@ -811,114 +755,6 @@ def _open_camera(camera_index: int):
     cap.set(cv2.CAP_PROP_FPS, 30)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
-
-
-class _PreviewWindow:
-    """Shows webcam + landmark overlay using cv2 highgui or a tkinter fallback."""
-
-    def __init__(self, title: str = "SpatialViewer - Webcam Hand Gestures", enabled: bool = True) -> None:
-        self.title = title
-        self.mode = "cv2" if enabled else "none"
-        self._root = None
-        self._label = None
-        self._photo = None
-        self._cv2_opened = False
-        self._pil_image = None
-        self._image_tk = None
-        self._quit_requested = False
-        self._reset_requested = False
-
-    def _on_close(self) -> None:
-        self._quit_requested = True
-
-    def _on_key(self, event) -> None:
-        keysym = (getattr(event, "keysym", "") or "").lower()
-        if keysym in ("q", "escape"):
-            self._quit_requested = True
-        elif keysym == "r":
-            self._reset_requested = True
-
-    def show(self, frame, is_rgb: bool = False) -> tuple[bool, bool]:
-        self._reset_requested = False
-        if self.mode == "none":
-            return False, False
-
-        import cv2
-
-        if self.mode == "cv2":
-            try:
-                bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR) if is_rgb else frame
-                cv2.imshow(self.title, bgr)
-                if not self._cv2_opened:
-                    self._cv2_opened = True
-                    print(f"[hand_gesture_bridge] Webcam preview opened (cv2): {self.title}", flush=True)
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), ord("Q"), 27) or cv2.getWindowProperty(self.title, cv2.WND_PROP_VISIBLE) == 0:
-                    self._quit_requested = True
-                elif key in (ord("r"), ord("R")):
-                    self._reset_requested = True
-                return self._quit_requested, self._reset_requested
-            except cv2.error:
-                self._cv2_opened = False
-                self.mode = "tk"
-
-        if self.mode == "tk":
-            if self._root is None:
-                try:
-                    import tkinter as tk
-                    from PIL import Image, ImageTk
-
-                    root = tk.Tk()
-                    root.title(self.title)
-                    root.protocol("WM_DELETE_WINDOW", self._on_close)
-                    root.bind("<Key>", self._on_key)
-                    root.lift()
-                    root.attributes("-topmost", True)
-                    root.after(1000, lambda: root.attributes("-topmost", False))
-                    try:
-                        root.focus_force()
-                    except Exception:
-                        pass
-                    label = tk.Label(root)
-                    label.pack()
-                    self._root = root
-                    self._label = label
-                    self._pil_image = Image
-                    self._image_tk = ImageTk
-                    print(f"[hand_gesture_bridge] Webcam preview opened (tk): {self.title}", flush=True)
-                except Exception as exc:
-                    print(f"Preview window unavailable ({exc}); running headless. Press Ctrl+C to quit.", flush=True)
-                    self.mode = "none"
-                    return False, False
-
-            try:
-                rgb = frame if is_rgb else cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                photo = self._image_tk.PhotoImage(image=self._pil_image.fromarray(rgb))
-                self._photo = photo
-                self._label.configure(image=photo)
-                self._root.update_idletasks()
-                self._root.update()
-            except Exception:
-                self._quit_requested = True
-
-            return self._quit_requested, self._reset_requested
-
-        return False, False
-
-    def close(self) -> None:
-        if self.mode == "cv2":
-            try:
-                import cv2
-
-                cv2.destroyAllWindows()
-            except Exception:
-                pass
-        elif self.mode == "tk" and self._root is not None:
-            try:
-                self._root.destroy()
-            except Exception:
-                pass
-            self._root = None
 
 
 @contextmanager
@@ -943,9 +779,8 @@ def run_webcam(
     camera_index: int = 0,
     udp_host: str = "127.0.0.1",
     udp_port: int = 5055,
-    show_preview: bool = True,
     export_dir: Path = EXPORT_DIR,
-    follow_unity: bool = False,
+    follow_unity: bool = True,
 ) -> int:
     import cv2
     from mediapipe import Image as MpImage, ImageFormat
@@ -965,15 +800,10 @@ def run_webcam(
 
     tracker = GestureTracker()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    preview = _PreviewWindow(enabled=show_preview)
     start_ms = time.monotonic_ns() // 1_000_000
     last_ts_ms = -1
-    prev_loop_t = time.monotonic()
-    fps = 0.0
-
     pid_file = export_dir / ".gesture_bridge.pid"
     model_name = _read_loaded_model_name(export_dir)
-    last_model_check = time.monotonic()
     ready = False
     failed_reads = 0
     cap = None
@@ -995,14 +825,6 @@ def run_webcam(
                 failed_reads = 0
 
                 now_mono = time.monotonic()
-                dt_loop = max(1e-4, now_mono - prev_loop_t)
-                prev_loop_t = now_mono
-                fps = (0.9 * fps + 0.1 * (1.0 / dt_loop)) if fps > 0 else (1.0 / dt_loop)
-
-                if now_mono - last_model_check >= 2.0:
-                    model_name = _read_loaded_model_name(export_dir)
-                    last_model_check = now_mono
-
                 frame = cv2.flip(frame, 1)
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 ts_ms = max(last_ts_ms + 1, (time.monotonic_ns() // 1_000_000) - start_ms)
@@ -1035,11 +857,13 @@ def run_webcam(
 
                 if follow_unity:
                     try:
-                        reply, peer = sock.recvfrom(64)
+                        reply, peer = sock.recvfrom(256)
                     except (socket.timeout, ConnectionResetError):
                         reply, peer = b"", None
-                    if reply != b"SpatialViewer" or peer != (udp_host, udp_port):
-                        if now_mono - last_reply > 10:
+                    if peer == (udp_host, udp_port) and reply == b"SpatialViewer:closed":
+                        break
+                    if peer != (udp_host, udp_port) or not tracker.accept_viewer_reply(reply):
+                        if now_mono - last_reply > 2:
                             if not ready:
                                 raise RuntimeError("Unity did not acknowledge gesture packets on UDP.")
                             print("Unity stopped responding. Releasing webcam.", flush=True)
@@ -1055,63 +879,6 @@ def run_webcam(
                     print(f"[hand_gesture_bridge] Tracking webcam {camera_index} -> "
                           f"{udp_host}:{udp_port} | Model: {model_name or 'waiting for Unity'}", flush=True)
 
-                if preview.mode != "none":
-                    if result.hand_landmarks:
-                        _draw_hands(rgb, result.hand_landmarks, is_rgb=True)
-                    _draw_axis_checkboxes(rgb, tracker, hands, ts_ms / 1000.0)
-
-                    badges = []
-                    if packet["turntable"]:
-                        badges.append("SPIN")
-                    if packet["precision"]:
-                        badges.append("SLOW")
-                    active_axes = "".join(ax for ax in ("X", "Y", "Z") if tracker.axes[ax]) or "NONE"
-                    badges.append(f"AXES:{active_axes}")
-                    badge_str = f" [{' '.join(badges)}]" if badges else ""
-                    ml_str = f" ({packet['rawGesture']} {packet['confidence']:.2f})" if packet["rawGesture"] != "None" else ""
-
-                    h, w = rgb.shape[:2]
-                    cv2.rectangle(rgb, (0, 0), (w, 40), (18, 22, 28), -1)
-                    cv2.rectangle(rgb, (0, h - 30), (w, h), (18, 22, 28), -1)
-                    top_txt = f"{model_name or 'Unity'} | {packet['gesture'].upper()}{badge_str}{ml_str} | {fps:.0f} FPS"
-                    cv2.putText(rgb, top_txt, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (100, 255, 160), 2)
-                    cv2.putText(
-                        rgb,
-                        "Pinch:Rot | V:Move | PointBox:Axis | 2Hand:Zoom+Roll | ThumbUp:Spin | ThumbDn:Slow | ILY:Reset | Palm:Hold",
-                        (8, h - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.34,
-                        (225, 225, 225),
-                        1,
-                    )
-
-                should_quit, should_reset = preview.show(rgb, is_rgb=True)
-                if should_quit:
-                    break
-                if should_reset:
-                    tracker.precision = False
-                    tracker.turntable = False
-                    sock.sendto(
-                        json.dumps({
-                            "gesture": "reset",
-                            "rotX": 0.0,
-                            "rotY": 0.0,
-                            "rotZ": 0.0,
-                            "panX": 0.0,
-                            "panY": 0.0,
-                            "zoomDelta": 0.0,
-                            "axisX": tracker.axes["X"],
-                            "axisY": tracker.axes["Y"],
-                            "axisZ": tracker.axes["Z"],
-                            "axesVersion": tracker.axes_version,
-                            "precision": False,
-                            "turntable": False,
-                            "confidence": 1.0,
-                            "rawGesture": "KeyReset",
-                            "ts": time.time(),
-                        }).encode("utf-8"),
-                        (udp_host, udp_port),
-                    )
     except KeyboardInterrupt:
         pass
     finally:
@@ -1123,7 +890,6 @@ def run_webcam(
         sock.close()
         if cap is not None:
             cap.release()
-        preview.close()
 
     return 0
 
@@ -1134,8 +900,9 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Unity UDP host")
     parser.add_argument("--port", type=int, default=5055, help="Unity UDP port")
     parser.add_argument("--glb", type=Path, default=None, help="Optional .glb model to load in Unity before tracking")
-    parser.add_argument("--no-preview", action="store_true", help="Disable webcam preview window (headless UDP only)")
+    parser.add_argument("--no-preview", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--export-dir", type=Path, default=EXPORT_DIR, help="Unity watch directory")
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--follow-unity", action="store_true", help="Wait for UDP replies and stop when Unity closes")
     args = parser.parse_args()
 
@@ -1149,14 +916,21 @@ def main() -> int:
             print(f"[hand_gesture_bridge] Ensuring {glb_path.name} is open and loaded in Unity...", flush=True)
             open_in_unity(
                 [SimpleNamespace(name=glb_path.stem, glb_path=glb_path)],
-                launch_gestures=False,
+                launch_gestures=True,
+                camera=args.camera, udp_host=args.host, udp_port=args.port,
                 wait_for_load=True,
                 export_dir=args.export_dir,
             )
 
+            return 0
+
+        if not args.worker:
+            from pipeline.unity import start_gesture_bridge
+            start_gesture_bridge(args.export_dir, args.host, args.port, camera=args.camera)
+            return 0
+
         with _single_bridge(args.export_dir):
-            return run_webcam(args.camera, args.host, args.port, show_preview=not args.no_preview,
-                              export_dir=args.export_dir, follow_unity=args.follow_unity or args.glb is not None)
+            return run_webcam(args.camera, args.host, args.port, export_dir=args.export_dir, follow_unity=args.follow_unity)
     except Exception as exc:
         _log_error(exc, args.export_dir / "gesture_bridge.log")
         return 1

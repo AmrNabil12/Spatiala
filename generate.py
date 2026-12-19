@@ -48,7 +48,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--unity-project", type=Path, default=DEFAULT_UNITY_PROJECT, help="Unity viewer project path")
     p.add_argument("--no-unity", action="store_true", help="generate only, don't open Unity or gesture watcher")
     p.add_argument("--no-gestures", action="store_true", help="open Unity without starting hand_gesture_bridge.py")
-    p.add_argument("--no-preview", action="store_true", help="run hand_gesture_bridge.py without webcam preview window")
+    p.add_argument("--no-preview", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
     if bool(args.images) == bool(args.resume_job):
         p.error('Provide input images OR --resume-job, not both')

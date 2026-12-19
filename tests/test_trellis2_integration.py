@@ -385,6 +385,49 @@ class TestLocalClientAndIntegration(unittest.TestCase):
             self.assertTrue(args.no_gestures)
             self.assertEqual(args.unity_project, Path(r"C:\Custom\UnityProject"))
 
+    @unittest.skipUnless(os.name == "nt", "Windows standalone player")
+    def test_fullscreen_launch_build_cache_and_hotload(self) -> None:
+        from types import SimpleNamespace
+        from pipeline.unity import open_in_unity
+
+        export = self.root / "export"
+        export.mkdir()
+        model = export / "mesh.glb"
+        model.write_bytes(DUMMY_GLB_BYTES)
+        script = self.root / "Assets/Scripts/SpatialViewerBuild.cs"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        player = self.root / "Build/SpatialViewer.exe"
+
+        def build(cmd, **kwargs):
+            self.assertIn("-batchmode", cmd)
+            self.assertIn("SpatialViewer.Editor.SpatialViewerBuild.BuildWindows", cmd)
+            self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+            data = player.parent / "SpatialViewer_Data"
+            data.mkdir(parents=True, exist_ok=True)
+            (data / "globalgamemanagers").touch()
+            player.touch()
+            player.with_suffix(".built").touch()
+            return SimpleNamespace(returncode=0)
+
+        def launch():
+            return open_in_unity([SimpleNamespace(glb_path=model)], export_dir=export,
+                                 project_path=self.root, wait_for_load=False, launch_gestures=False)
+
+        with patch("pipeline.unity.find_unity_editor", return_value="Unity.exe"), patch(
+            "pipeline.unity.subprocess.run", side_effect=build
+        ) as builds, patch("pipeline.unity.subprocess.Popen") as spawn, patch(
+            "pipeline.unity._player_running", side_effect=[False, False, True]
+        ):
+            launch()
+            self.assertEqual(spawn.call_args.args[0],
+                             [str(player), "-screen-fullscreen", "1", "-window-mode", "borderless"])
+            self.assertTrue(json.loads((export / ".open_request").read_text())["standalone"])
+            launch()
+            self.assertEqual(builds.call_count, 1)
+            self.assertIsNone(launch()["unity_proc"])
+            self.assertEqual(spawn.call_count, 2)
+
     def test_open_in_unity_stages_glb_and_launches_unity_and_gestures(self) -> None:
         from types import SimpleNamespace
         from pipeline.unity import open_in_unity
@@ -451,9 +494,11 @@ class TestLocalClientAndIntegration(unittest.TestCase):
         gesture_cmd, gesture_kwargs = popen_calls[1]
         self.assertTrue(gesture_cmd[1].endswith("hand_gesture_bridge.py"))
         self.assertIn("--follow-unity", gesture_cmd)
+        self.assertIn("--no-preview", gesture_cmd)
+        self.assertEqual(gesture_kwargs["stdin"], subprocess.DEVNULL)
         self.assertIn(str(export_dir.resolve()), gesture_cmd)
-        if os.name == "nt" and hasattr(subprocess, "CREATE_NEW_CONSOLE"):
-            self.assertEqual(gesture_kwargs.get("creationflags"), subprocess.CREATE_NEW_CONSOLE)
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            self.assertEqual(gesture_kwargs.get("creationflags"), subprocess.CREATE_NO_WINDOW)
 
         # Case 2: Unity already open + gesture PID already running -> hot-load only, no duplicate processes
         (export_dir / ".gesture_bridge.pid").write_text("4242", encoding="utf-8")

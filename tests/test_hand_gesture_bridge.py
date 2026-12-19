@@ -321,6 +321,32 @@ class TestGestureTracker(unittest.TestCase):
         self.assertTrue(p5["axisX"])
         self.assertEqual(p5["axesVersion"], 2)
 
+    def test_viewer_buttons_pointing_progress_and_mouse_sync(self) -> None:
+        tracker = GestureTracker(checkbox_dwell_s=0.38)
+        # Unity's first reply reports a mouse-disabled X and the rendered button bounds.
+        self.assertFalse(tracker.accept_viewer_reply(b"malformed"))
+        self.assertTrue(tracker.accept_viewer_reply(b"SpatialViewer|3|6|0.02|0.03|0.05|0.06|0.055"))
+        self.assertFalse(tracker.axes["X"])
+        point = _base_hand()
+        point[8] = Landmark(.15 + .70 * .10, .10 + .80 * .06)
+
+        def send(ts):
+            return tracker.update([point], ts=ts, canned_gestures=[("Pointing_Up", .99)])
+
+        start = send(1)
+        self.assertTrue(start["pointing"])
+        self.assertEqual((start["pointX"], start["pointY"]), (.10, .06))
+        self.assertEqual(start["hoverAxis"], "Y")
+        self.assertAlmostEqual(send(1.19)["hoverProgress"], .5)
+        self.assertEqual(send(1.4)["gesture"], "toggle_axis")
+        # A delayed acknowledgement must not undo the finger selection.
+        tracker.accept_viewer_reply(b"SpatialViewer|3|6|0.02|0.03|0.05|0.06|0.055")
+        self.assertFalse(send(2)["axisY"])
+        self.assertEqual(send(2.5)["axesVersion"], 1)
+        self.assertFalse(tracker.update([], ts=3)["pointing"])
+        tracker.accept_viewer_reply(b"SpatialViewer|4|5|0.02|0.03|0.05|0.06|0.055")
+        self.assertEqual(tracker.axes, {"X": True, "Y": False, "Z": True})
+
     def test_axis_constraints_single_pair_all_and_none(self) -> None:
         cases = (
             ((True, True, True), True, True, False),
