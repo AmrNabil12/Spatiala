@@ -12,7 +12,7 @@ namespace SpatialViewer
         };
         static readonly string[] Labels = { "X", "Y", "Z" };
         readonly Rect[] buttons = new Rect[3];
-        GUIStyle label;
+        GUIStyle label, statusLabel;
         float scale;
         int width, height;
         int revision;
@@ -81,7 +81,7 @@ namespace SpatialViewer
             GUI.DrawTexture(rect, Texture2D.whiteTexture, ScaleMode.StretchToFill, true, 0, color, stroke, radius);
         }
 
-        public void Draw()
+        public void Draw(string trackingStatus)
         {
             if (Event.current.type != EventType.Repaint) return;
             label ??= new GUIStyle(GUI.skin.label) {
@@ -105,6 +105,16 @@ namespace SpatialViewer
                     Paint(new Rect(b.center.x - 9 * scale, b.yMax - 10 * scale, 18 * scale, 2 * scale), tint, scale);
                 if (focus && pointing && progress > 0)
                     Paint(new Rect(b.x, b.yMax + 5 * scale, b.width * progress, 3 * scale), Color.white, scale);
+            }
+            if (!string.IsNullOrEmpty(trackingStatus))
+            {
+                statusLabel ??= new GUIStyle(label) { fontStyle = FontStyle.Normal };
+                statusLabel.fontSize = Mathf.RoundToInt(15 * scale);
+                statusLabel.normal.textColor = new Color(.78f, .93f, 1f);
+                var status = new Rect(buttons[0].x, buttons[0].yMax + 12 * scale,
+                                      buttons[2].xMax - buttons[0].x, 30 * scale);
+                Paint(status, new Color(.015f, .037f, .092f, .76f), 12 * scale);
+                GUI.Label(status, trackingStatus, statusLabel);
             }
             if (!pointing) return;
             float r = 11 * scale;

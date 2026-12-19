@@ -67,6 +67,52 @@ class TestGestureTracker(unittest.TestCase):
         self.assertEqual(p2["gesture"], "zoom")
         self.assertGreater(p2["zoomDelta"], 0.0)
 
+    def test_slow_two_hand_zoom_accumulates_and_reverses_with_partial_drops(self):
+        for drop in (False, True):
+            tracker = GestureTracker()
+            def move(i, separation):
+                pair = [_shift_hand(_base_hand(), side * separation / 2, 0) for side in (-1, 1)]
+                if drop and i % 2:
+                    pair.pop()
+                packet = tracker.update(pair, ts=1+i/30)
+                self.assertEqual(packet["hands"], len(pair))
+                self.assertEqual(packet["rotZ"], 0)
+                return packet["zoomDelta"]
+
+            # Each frame travels less than the historical per-frame threshold.
+            spread = sum(move(i, .3 + .003*i) for i in range(41))
+            close = sum(move(i, .42 - .003*(i-40)) for i in range(41, 81))
+            self.assertGreater(spread, .30)
+            self.assertLess(close, -.30)
+            settled = sum(move(i, .30) for i in range(81, 110))
+            self.assertAlmostEqual(spread + close + settled, 0, delta=.02)
+
+    def test_webcam_at_seven_and_a_half_fps_keeps_zoom_and_short_holds(self):
+        tracker = GestureTracker()
+        left = _shift_hand(_base_hand(), -.15, 0)
+        right = _shift_hand(_base_hand(), .15, 0)
+        tracker.update([left, right], ts=0)
+        pause = tracker.update([left], ts=1/7.5)
+        self.assertEqual(pause["hands"], 1)
+        self.assertEqual(pause["gesture"], "idle")
+        resume = tracker.update([left, _shift_hand(right, .06, 0)], ts=2/7.5)
+        self.assertGreater(resume["zoomDelta"], .1)
+        for i in range(3):
+            packet = tracker.update([left], ts=1+i/7.5, canned_gestures=[("Thumb_Up", .94)])
+        self.assertEqual(packet["gesture"], "toggle_turntable")
+        self.assertTrue(packet["turntable"])
+
+    def test_zoom_does_not_drift_on_stationary_hands_or_jump_after_loss(self):
+        tracker = GestureTracker()
+        left = _shift_hand(_base_hand(), -.15, 0)
+        right = _shift_hand(_base_hand(), .15, 0)
+        for i in range(40):
+            packet = tracker.update([left, _shift_hand(right, .001*(-1)**i, 0)], ts=1+i/30)
+            self.assertEqual(packet["zoomDelta"], 0)
+        tracker.update([left], ts=2.4)
+        packet = tracker.update([left, _shift_hand(right, .22, 0)], ts=2.45)
+        self.assertEqual(packet["zoomDelta"], 0)
+
     def test_fist_and_open_palm_stay_idle_and_bridge_transitions(self) -> None:
         tracker = GestureTracker(hold_frames=2, dead_zone=0.001, ema_alpha=1.0)
         fist = _base_hand()

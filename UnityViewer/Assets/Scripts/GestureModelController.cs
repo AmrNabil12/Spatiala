@@ -25,6 +25,7 @@ namespace SpatialViewer
         public bool axisX = true;
         public bool axisY = true;
         public bool axisZ = true;
+        public int hands;
         public int axesVersion;
         public int viewerRevision;
         public bool pointing;
@@ -78,6 +79,20 @@ namespace SpatialViewer
         private bool _udpBound;
         public bool Listening => _udpBound && _running;
         private bool _showDiagnostics;
+        private bool _logTracking;
+        private float _nextTrackingLog;
+        private bool _trackingRequested;
+        private float _trackingSince;
+        private float _lastPacketTime = -10f;
+        private int _hands;
+        private string _trackingAction;
+        private float _actionUntil;
+
+        public void ExpectTracking(bool enabled)
+        {
+            _trackingRequested = enabled;
+            _trackingSince = Time.unscaledTime;
+        }
         private readonly ConcurrentQueue<string> _incomingJson = new ConcurrentQueue<string>();
         private int _receivedPackets;
 
@@ -105,6 +120,7 @@ namespace SpatialViewer
         private void Start()
         {
             Application.runInBackground = true;
+            _logTracking = Environment.GetEnvironmentVariable("SPATIALVIEWER_DIAGNOSTICS") == "1";
 
             if (watcher == null)
                 watcher = GetComponent<GlbFolderWatcher>();
@@ -146,10 +162,17 @@ namespace SpatialViewer
                     continue;
 
                 _receivedPackets++;
+                _lastPacketTime = Time.unscaledTime;
+                _hands = packet.hands;
                 _activeGesture = packet.gesture ?? "idle";
                 _precisionMode = packet.precision;
 
                 _axes.Receive(packet);
+                if (_activeGesture != "idle")
+                {
+                    _trackingAction = _activeGesture;
+                    _actionUntil = Time.unscaledTime + (_activeGesture.StartsWith("toggle_") || _activeGesture == "reset" ? .8f : .16f);
+                }
 
                 if (_activeGesture == "reset")
                 {
@@ -304,6 +327,11 @@ namespace SpatialViewer
             target.localPosition = Vector3.Lerp(target.localPosition, _desiredPosition, t);
             float currentScale = Mathf.Lerp(target.localScale.x, _desiredScale, t);
             target.localScale = Vector3.one * currentScale;
+            if (_logTracking && Time.unscaledTime >= _nextTrackingLog)
+            {
+                _nextTrackingLog = Time.unscaledTime + .5f;
+                Debug.Log($"[Tracking] {TrackingStatus()}  scale={currentScale:F3}  packets={_receivedPackets}");
+            }
         }
 
         public void ResetPose()
@@ -466,12 +494,37 @@ namespace SpatialViewer
 #endif
         }
 
+        private string TrackingStatus()
+        {
+            if (Time.unscaledTime - _lastPacketTime > 1f)
+            {
+                if (!_trackingRequested) return null;
+                if (!Listening || _receivedPackets > 0 || Time.unscaledTime - _trackingSince > 12f)
+                    return "Tracking offline";
+                return "Starting camera...";
+            }
+            if (_hands == 0) return "No hands detected";
+            if (_hands >= 2) return $"2 hands   Zoom {Mathf.RoundToInt(_desiredScale * 100)}%";
+            if (Time.unscaledTime < _actionUntil)
+            {
+                switch (_trackingAction)
+                {
+                    case "rotate": return "1 hand   Rotate";
+                    case "pan": return "1 hand   Pan";
+                    case "toggle_turntable": return _turntableActive ? "Spin on" : "Spin off";
+                    case "toggle_precision": return _precisionMode ? "Precision on" : "Precision off";
+                    case "reset": return "View reset";
+                }
+            }
+            return _precisionMode ? "1 hand   Precision" : "1 hand detected";
+        }
+
         private void OnGUI()
         {
 #if ENABLE_INPUT_SYSTEM
             if (Keyboard.current != null && Keyboard.current.f12Key.wasPressedThisFrame) return;
 #endif
-            _axes.Draw();
+            if (Event.current.type == EventType.Repaint) _axes.Draw(TrackingStatus());
             if (!_showDiagnostics) return;
             var style = new GUIStyle(GUI.skin.box)
             {
@@ -505,7 +558,17 @@ namespace SpatialViewer
             try
             {
                 _udpClient = new UdpClient();
-                _udpClient.Client.Bind(new IPEndPoint(IPAddress.Loopback, udpPort));
+                try
+                {
+                    _udpClient.Client.Bind(new IPEndPoint(IPAddress.Loopback, udpPort));
+                }
+                catch (SocketException ex) when (ex.SocketErrorCode == SocketError.AddressAlreadyInUse ||
+                                                 ex.SocketErrorCode == SocketError.AccessDenied)
+                {
+                    // Another app may own 5055. Report the chosen port with the GLB confirmation.
+                    _udpClient.Client.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                }
+                udpPort = ((IPEndPoint)_udpClient.Client.LocalEndPoint).Port;
                 _udpClient.Client.ReceiveTimeout = 500;
                 _udpBound = true;
                 _running = true;

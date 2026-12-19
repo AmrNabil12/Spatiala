@@ -91,6 +91,10 @@ class OneEuroFilter:
         return x_hat
 
 
+def _outside_dead_zone(delta: float, threshold: float) -> float:
+    return math.copysign(max(0.0, abs(delta) - threshold), delta)
+
+
 def _dist2d(a: Landmark, b: Landmark) -> float:
     return math.hypot(a.x - b.x, a.y - b.y)
 
@@ -191,7 +195,7 @@ class GestureTracker:
         self._dy_filter = OneEuroFilter(min_cutoff, beta, d_cutoff)
         self._panx_filter = OneEuroFilter(min_cutoff, beta, d_cutoff)
         self._pany_filter = OneEuroFilter(min_cutoff, beta, d_cutoff)
-        self._zoom_filter = OneEuroFilter(min_cutoff, beta, d_cutoff)
+        self._zoom_filter = OneEuroFilter(max(4.0, min_cutoff), beta, d_cutoff)
         self._roll_filter = OneEuroFilter(min_cutoff, beta, d_cutoff)
 
         self._prev_pinch_xy: tuple[float, float] | None = None
@@ -205,11 +209,13 @@ class GestureTracker:
         self._pending_frames = 0
 
         self._was_two_hand = False
+        self._hand_count = 0
         self._two_hand_guard_until = -1.0
         self._action_guard_until = -1.0
         self._last_seen_ts: float | None = None
         self._had_gap = False
 
+        self._hold_started = 0.0
         self._thumb_up_frames = 0
         self._thumb_down_frames = 0
         self._reset_frames = 0
@@ -230,6 +236,7 @@ class GestureTracker:
         self._roll_filter.reset()
 
     def _reset_discrete_holds(self) -> None:
+        self._hold_started = 0.0
         self._thumb_up_frames = 0
         self._thumb_down_frames = 0
         self._reset_frames = 0
@@ -282,12 +289,22 @@ class GestureTracker:
         if canned_gestures:
             raw_gesture, confidence = canned_gestures[0]
 
+        self._hand_count = len(hands)
+        # Low-light webcams can deliver only 7.5 fps (133 ms per frame).
+        grace = max(self.missing_grace_s, .18) if self._was_two_hand else self.missing_grace_s
+        # A partial detection should pause a two-hand gesture, not start
+        # one-hand commands or repeatedly throw away the separation anchor.
+        if (len(hands) == 1 and self._was_two_hand and self._last_seen_ts is not None
+                and now - self._last_seen_ts <= grace):
+            self._had_gap = True
+            return self._packet("idle", ts=now, confidence=confidence, raw_gesture=raw_gesture)
+
         # Empty frame handling with brief tracking-loss grace window
         if not hands:
             if (
                 self._active_mode in ("rotate", "pan", "zoom")
                 and self._last_seen_ts is not None
-                and (now - self._last_seen_ts) <= self.missing_grace_s
+                and (now - self._last_seen_ts) <= grace
             ):
                 self._had_gap = True
                 return self._packet(self._active_mode, ts=now, confidence=confidence, raw_gesture=raw_gesture)
@@ -305,6 +322,7 @@ class GestureTracker:
 
         was_gap = self._had_gap
         self._had_gap = False
+        previous_seen = self._last_seen_ts
         self._last_seen_ts = now
         sens = 0.25 if self.precision else 1.0
 
@@ -323,19 +341,21 @@ class GestureTracker:
             dist = _dist2d(c0, c1)
             angle_deg = math.degrees(math.atan2(c1.y - c0.y, c1.x - c0.x))
 
-            zoom_delta = 0.0
-            rot_z = 0.0
-            if self._active_mode != "zoom" or self._prev_two_hand_dist is None or (was_gap and abs(dist - self._prev_two_hand_dist) > 0.15):
+            if (self._active_mode != "zoom" or self._prev_two_hand_dist is None
+                    or (was_gap and (abs(dist - self._prev_two_hand_dist) > 0.15
+                                    or now - previous_seen > grace * 2))):
                 self._reset_motion_anchors()
                 self._active_mode = "zoom"
-                self._prev_two_hand_dist = dist
+                self._prev_two_hand_dist = self._filter_val(self._zoom_filter, dist, now)
                 self._prev_two_hand_angle = angle_deg
                 return self._packet("zoom", ts=now, confidence=confidence, raw_gesture=raw_gesture)
 
-            raw_z = dist - self._prev_two_hand_dist
-            if abs(raw_z) < self.dead_zone:
-                raw_z = 0.0
-            zoom_delta = self._filter_val(self._zoom_filter, raw_z, now) * self.zoom_gain * sens
+            # Filter absolute separation. Only advance the anchor by the motion
+            # applied, so slow spreads accumulate and holding still cannot drift.
+            distance = self._filter_val(self._zoom_filter, dist, now)
+            raw_z = _outside_dead_zone(distance - self._prev_two_hand_dist, self.dead_zone)
+            self._prev_two_hand_dist += raw_z
+            zoom_delta = raw_z * self.zoom_gain * sens
 
             raw_roll = _wrap_angle_deg(
                 angle_deg - (self._prev_two_hand_angle if self._prev_two_hand_angle is not None else angle_deg)
@@ -343,12 +363,10 @@ class GestureTracker:
             # Detection order is unstable. A line joining two palms has a
             # 180-degree period, so reversing the hands must not spin the model.
             raw_roll = (raw_roll + 90.0) % 180.0 - 90.0
-            if abs(raw_roll) < 1.2:
-                raw_roll = 0.0
+            raw_roll = _outside_dead_zone(raw_roll, 1.2)
+            self._prev_two_hand_angle += raw_roll
             rot_z = self._filter_val(self._roll_filter, raw_roll, now) * self.roll_gain * sens if self.axes["Z"] else 0.0
 
-            self._prev_two_hand_dist = dist
-            self._prev_two_hand_angle = angle_deg
             return self._packet(
                 "zoom",
                 rot_z=rot_z,
@@ -361,7 +379,7 @@ class GestureTracker:
         # Transition guard: 2 hands -> 1 hand settle period prevents stray jump
         if self._was_two_hand:
             self._was_two_hand = False
-            self._two_hand_guard_until = now + self.transition_cooldown
+            self._two_hand_guard_until = previous_seen + self.transition_cooldown
             self._reset_motion_anchors()
             self._reset_discrete_holds()
             self._pinch_active = False
@@ -378,7 +396,7 @@ class GestureTracker:
         def ml_is(name: str, thresh: float = 0.58) -> bool:
             return raw_gesture == name and confidence >= thresh
 
-        no_ml = raw_gesture in ("None", "")
+        no_ml = raw_gesture in ("None", "") or confidence < .50
 
         pinch_clear = pinch_ratio >= (PINCH_EXIT_RATIO if self._pinch_active else PINCH_ENTER_RATIO)
         is_open_palm = ml_is("Open_Palm", 0.58) or (
@@ -428,7 +446,13 @@ class GestureTracker:
             self._pending_frames = 0
             return self._packet("idle", ts=now, confidence=confidence, raw_gesture=raw_gesture)
 
-        action_hold = max(2, self.hold_frames - 1)
+        def held(frames: int) -> bool:
+            if frames == 1:
+                self._hold_started = now
+            # Keep the original frame threshold at 30 fps. At low frame rates
+            # use elapsed time, still requiring at least three detections.
+            count = max(2, self.hold_frames - 1)
+            return frames >= count or (frames >= 3 and now - self._hold_started >= count / 30)
 
         # 3) Thumb Up -> Toggle Auto-Turntable
         if is_thumb_up:
@@ -440,7 +464,7 @@ class GestureTracker:
             self._pending_frames = 0
             self._thumb_down_frames = self._reset_frames = 0
             self._thumb_up_frames += 1
-            if self._thumb_up_frames >= action_hold and not self._thumb_up_fired:
+            if held(self._thumb_up_frames) and not self._thumb_up_fired:
                 self.turntable = not self.turntable
                 self._thumb_up_fired = True
                 self._action_guard_until = now + self.action_cooldown
@@ -460,7 +484,7 @@ class GestureTracker:
             self._pending_frames = 0
             self._reset_frames = 0
             self._thumb_down_frames += 1
-            if self._thumb_down_frames >= action_hold and not self._thumb_down_fired:
+            if held(self._thumb_down_frames) and not self._thumb_down_fired:
                 self.precision = not self.precision
                 self._thumb_down_fired = True
                 self._action_guard_until = now + self.action_cooldown
@@ -479,7 +503,7 @@ class GestureTracker:
             self._pending_mode = None
             self._pending_frames = 0
             self._reset_frames += 1
-            if self._reset_frames >= action_hold and not self._reset_fired:
+            if held(self._reset_frames) and not self._reset_fired:
                 self.precision = False
                 self.turntable = False
                 self._reset_fired = True
@@ -593,9 +617,10 @@ class GestureTracker:
                 self._prev_pinch_xy = (px, py)
                 return self._packet("rotate", ts=now, confidence=confidence, raw_gesture=raw_gesture)
 
-            dx = px - self._prev_pinch_xy[0]
-            dy = py - self._prev_pinch_xy[1]
-            self._prev_pinch_xy = (px, py)
+            x, y = self._prev_pinch_xy
+            dx = _outside_dead_zone(px - x, self.dead_zone)
+            dy = _outside_dead_zone(py - y, self.dead_zone)
+            self._prev_pinch_xy = (x + dx, y + dy)
 
             ax, ay, az = self.axes["X"], self.axes["Y"], self.axes["Z"]
             if not (ax or ay or az):
@@ -603,10 +628,6 @@ class GestureTracker:
                 self._dy_filter.reset()
                 return self._packet("rotate", ts=now, confidence=confidence, raw_gesture=raw_gesture)
 
-            if abs(dx) < self.dead_zone:
-                dx = 0.0
-            if abs(dy) < self.dead_zone:
-                dy = 0.0
             fdx = self._filter_val(self._dx_filter, dx, now)
             fdy = self._filter_val(self._dy_filter, dy, now)
 
@@ -638,15 +659,12 @@ class GestureTracker:
                 self._prev_pan_xy = (px, py)
                 return self._packet("pan", ts=now, confidence=confidence, raw_gesture=raw_gesture)
 
-            dx = px - self._prev_pan_xy[0]
-            dy = self._prev_pan_xy[1] - py  # screen +y is down -> hand up yields positive panY
-            if abs(dx) < self.dead_zone:
-                dx = 0.0
-            if abs(dy) < self.dead_zone:
-                dy = 0.0
+            x, y = self._prev_pan_xy
+            dx = _outside_dead_zone(px - x, self.dead_zone)
+            dy = _outside_dead_zone(y - py, self.dead_zone)  # Screen +y is down.
             fpx = self._filter_val(self._panx_filter, dx, now)
             fpy = self._filter_val(self._pany_filter, dy, now)
-            self._prev_pan_xy = (px, py)
+            self._prev_pan_xy = (x + dx, y - dy)
             return self._packet(
                 "pan",
                 pan_x=fpx * self.pan_gain * sens,
@@ -673,6 +691,7 @@ class GestureTracker:
     ) -> dict:
         return {
             "gesture": gesture,
+            "hands": self._hand_count,
             "rotX": round(rot_x, 3),
             "rotY": round(rot_y, 3),
             "rotZ": round(rot_z, 3),
@@ -793,9 +812,9 @@ def run_webcam(
         base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
         running_mode=vision.RunningMode.VIDEO,
         num_hands=2,
-        min_hand_detection_confidence=0.55,
-        min_hand_presence_confidence=0.55,
-        min_tracking_confidence=0.55,
+        min_hand_detection_confidence=0.5,
+        min_hand_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
     )
 
     tracker = GestureTracker()

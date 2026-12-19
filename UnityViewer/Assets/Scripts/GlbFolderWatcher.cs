@@ -17,6 +17,7 @@ namespace SpatialViewer
         public double loaded_at;
         public string error;
         public bool gestures;
+        public int udp_port;
         public bool standalone;
 
         // The standalone player lives under <project>/Build, one level deeper than Assets.
@@ -315,9 +316,13 @@ namespace SpatialViewer
                 var pending = ViewerRequest.Pending();
                 if (pending != null && request.request_id != pending.request_id) return;
                 request.loaded_at = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;
-                if (request.gestures && string.IsNullOrEmpty(request.error) &&
-                    (!TryGetComponent<GestureModelController>(out var receiver) || !receiver.Listening || receiver.udpPort != 5055))
-                    request.error = "The viewer could not listen on UDP 5055. Close other playing viewers or check the receiver.";
+                if (TryGetComponent<GestureModelController>(out var receiver))
+                {
+                    if (receiver.Listening) request.udp_port = receiver.udpPort;
+                    if (request.request_id != null) receiver.ExpectTracking(request.gestures);
+                }
+                if (request.gestures && string.IsNullOrEmpty(request.error) && request.udp_port == 0)
+                    request.error = "Could not start the local gesture receiver.";
                 string marker = Path.Combine(watchFolder, string.IsNullOrEmpty(request.error) ? ".model_loaded" : ".model_failed");
                 string temp = marker + ".tmp";
                 File.WriteAllText(temp, JsonUtility.ToJson(request));

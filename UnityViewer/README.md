@@ -21,12 +21,12 @@ The scene starts with diagnostics hidden. Leave them hidden for clean captures. 
 
 ## Hand tracking
 
-Pinch and move to rotate, make a V to pan, or spread and twist two hands to zoom and roll. Hold a thumbs-up to toggle spin, a thumbs-down for precision, or the I-love-you sign to reset. Raise one index finger and guide the on-screen ring onto X, Y or Z. Hold for 0.38 seconds, then move off the button before selecting it again. The other axes stay unchanged. The bridge exits when the viewer closes and also stops if the viewer stops responding for two seconds.
+The readout below X/Y/Z shows the detected hand count. With both hands visible, spread them apart to zoom in or bring them together to zoom out. Neither hand needs to pinch. Twist the pair to roll. The zoom percentage shows the model scale. With one hand, pinch and move to rotate or make a V to pan. Hold a thumbs-up to toggle spin, a thumbs-down for precision, or the I-love-you sign to reset. Raise one index finger and guide the on-screen ring onto X, Y or Z. Hold for 0.38 seconds, then move off the button before selecting it again. The other axes stay unchanged. The bridge exits when the viewer closes and also stops if the viewer stops responding for two seconds.
 
 ## Launch troubleshooting
 
 - Use Unity Editor 6000.6.10f1. The bundled project uses URP, glTFast and the Input System. If Unity Hub installed the editor outside the usual Windows location, set `UNITY_EDITOR_PATH` in your local `.env`.
 - If the project is already open and a build is needed, select **SpatialViewer > Build Windows Player** in Unity. For development, open `Assets/Scenes/SpatialViewer.unity` and press Play. The Editor keeps its own panes. The automatic Windows launcher uses the standalone player.
 - For an external viewer, use the same `Assets/Scripts`, `Assets/GalacticStage` and matching scene. Older projects without `SpatialViewerBuild.cs` and non-Windows platforms use Editor Play mode. The client writes a local watch path in that project's `UserSettings` directory.
-- Save changes in other scenes before switching. Stop unrelated Play Mode sessions using UDP 5055. The viewer accepts packets from the local machine only.
+- Save changes in other scenes before switching. The viewer listens on the local machine only. If UDP 5055 is busy, the automatic launcher uses the alternate port Unity reports. Press H to check the port and packet count.
 - If launch fails, check `UnityViewer/Logs/player-build.log`, the Unity player log and `unity_export/gesture_bridge.log`. Check camera access and close other apps using the webcam. Retry with an existing GLB to avoid another generation charge.

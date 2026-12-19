@@ -224,7 +224,7 @@ def _wait_for_unity_model_loaded(
     timeout_seconds: float = 90.0,
     poll_interval: float = 0.4,
     player: subprocess.Popen | None = None,
-) -> bool:
+) -> dict | None:
     """Wait until GlbFolderWatcher writes .model_loaded confirming expected_glb is displayed."""
     markers = (export_dir / ".model_loaded", export_dir / ".model_failed")
     expected_path = expected_glb.resolve()
@@ -240,7 +240,7 @@ def _wait_for_unity_model_loaded(
                         and Path(data["glb"]).resolve() == expected_path):
                     if marker.name == ".model_failed":
                         raise RuntimeError(f"Unity viewer failed: {data.get('error', expected_glb)}")
-                    return True
+                    return data
             except (OSError, ValueError, KeyError, TypeError):
                 pass
 
@@ -248,7 +248,7 @@ def _wait_for_unity_model_loaded(
             raise RuntimeError("SpatialViewer closed before the requested model loaded.")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return False
+            return None
         time.sleep(min(poll_interval, remaining))
 
 
@@ -330,18 +330,21 @@ def open_in_unity(
     model_loaded = False
     if wait_for_load or launch_gestures:
         logger.info("Waiting for Unity to open and load %s...", staged[-1].name)
-        model_loaded = _wait_for_unity_model_loaded(
+        confirmation = _wait_for_unity_model_loaded(
             export_dir,
             staged[-1],
             request_id=request_id,
             timeout_seconds=load_timeout,
             player=unity_proc if standalone else None,
         )
-        if not model_loaded:
+        if not confirmation:
             raise TimeoutError(
                 f"Unity did not confirm {staged[-1]} within {load_timeout:g}s. "
                 "Check the Unity Console and the SpatialViewer scene. Gestures were not started."
             )
+        model_loaded = True
+        if udp_host == "127.0.0.1" and udp_port == 5055:
+            udp_port = confirmation.get("udp_port") or udp_port
         logger.info("Unity confirmed %s", staged[-1].name)
 
     gesture_proc: subprocess.Popen | None = None

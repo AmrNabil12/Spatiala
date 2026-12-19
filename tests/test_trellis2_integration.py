@@ -455,7 +455,7 @@ class TestLocalClientAndIntegration(unittest.TestCase):
                 def _write_marker() -> None:
                     time.sleep(0.05)
                     (export_dir / ".model_loaded").write_text(
-                        json.dumps({**json.loads((export_dir / ".open_request").read_text()), "loaded_at": time.time()}),
+                        json.dumps({**json.loads((export_dir / ".open_request").read_text()), "udp_port": 55012, "loaded_at": time.time()}),
                         encoding="utf-8",
                     )
 
@@ -493,6 +493,7 @@ class TestLocalClientAndIntegration(unittest.TestCase):
         self.assertIn("SpatialViewer.Editor.SpatialViewerAutoPlay.OpenAndPlay", unity_cmd)
         gesture_cmd, gesture_kwargs = popen_calls[1]
         self.assertTrue(gesture_cmd[1].endswith("hand_gesture_bridge.py"))
+        self.assertEqual(gesture_cmd[gesture_cmd.index("--port") + 1], "55012")
         self.assertIn("--follow-unity", gesture_cmd)
         self.assertIn("--no-preview", gesture_cmd)
         self.assertEqual(gesture_kwargs["stdin"], subprocess.DEVNULL)
@@ -508,7 +509,7 @@ class TestLocalClientAndIntegration(unittest.TestCase):
         )
         def confirm(*args, **kwargs):
             (export_dir / ".model_loaded").write_text((export_dir / ".open_request").read_text())
-            return True
+            return json.loads((export_dir / ".model_loaded").read_text())
 
         popen_calls.clear()
         with patch("pipeline.unity._wait_for_unity_model_loaded", side_effect=confirm), patch("pipeline.unity._is_unity_project_open", return_value=True), patch(
