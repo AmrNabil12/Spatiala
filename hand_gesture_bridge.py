@@ -758,6 +758,75 @@ def _log_error(exc: BaseException, log_file: Path = LOG_FILE) -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
+@dataclass
+class _Detection:
+    points: list[Landmark]
+    world: list[Landmark]
+    gesture: tuple[str, float]
+
+    @property
+    def palm(self) -> Landmark:
+        wrist, base = self.points[0], self.points[9]
+        return Landmark((wrist.x + base.x) / 2, (wrist.y + base.y) / 2)
+
+    def overlaps(self, other: "_Detection") -> bool:
+        # A hand can appear in the full image and both overlapping regions.
+        # Use the palm, not handedness (two users may show the same hand).
+        size = max(_palm_size(self.points), _palm_size(other.points))
+        return _dist2d(self.palm, other.palm) < max(.045, .75 * size)
+
+
+def _detections(result, width, height, left=0, tile_width=None, pad=0):
+    """Map a padded crop back to the mirrored full camera frame."""
+    sx = ((tile_width or width) + 2 * pad) / width
+    sy = (height + 2 * pad) / height
+    worlds = result.hand_world_landmarks or []
+    gestures = result.gestures or []
+    for i, hand in enumerate(result.hand_landmarks or []):
+        if len(hand) != 21:
+            continue
+        points = [Landmark(p.x * sx + (left - pad) / width, p.y * sy - pad / height, p.z * sx)
+                  for p in hand]
+        world = [Landmark(p.x, p.y, p.z) for p in worlds[i]] if i < len(worlds) else []
+        labels = gestures[i] if i < len(gestures) else []
+        gesture = (labels[0].category_name, float(labels[0].score)) if labels else ("None", 0.0)
+        yield _Detection(points, world, gesture)
+
+
+def _find_hands(rgb, result, scan):
+    """Keep full-frame tracking and recover misses at a second scale."""
+    import cv2
+
+    height, width = rgb.shape[:2]
+    found = []
+
+    def add_unique(candidates):
+        for hand in candidates:
+            if not any(hand.overlaps(existing) for existing in found):
+                found.append(hand)
+                if len(found) == 2:
+                    break
+
+    add_unique(_detections(result, width, height))
+    if len(found) == 2:
+        return found
+
+    # A small neutral border gives the palm detector room to place its box
+    # beyond an image edge. Never mirror the border into a phantom hand.
+    tile_width = round(width * .60)
+    pad = round(height * .04)
+    offsets = [0, width - tile_width]
+    if found and found[0].palm.x < .5:
+        offsets.reverse()
+    for left in offsets:
+        crop = cv2.copyMakeBorder(rgb[:, left:left + tile_width], pad, pad, pad, pad,
+                                  cv2.BORDER_CONSTANT, value=(85, 85, 85))
+        add_unique(_detections(scan(crop), width, height, left, tile_width, pad))
+        if len(found) == 2:
+            break
+    return found
+
+
 def _open_camera(camera_index: int):
     import cv2
 
@@ -817,6 +886,16 @@ def run_webcam(
         min_tracking_confidence=0.5,
     )
 
+    # Still-image mode isolates the crops from each other and from the video
+    # tracker's temporal state, even when the camera only delivers a few fps.
+    recovery_options = vision.GestureRecognizerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
+        running_mode=vision.RunningMode.IMAGE,
+        num_hands=2,
+        min_hand_detection_confidence=.35,
+        min_hand_presence_confidence=.35,
+    )
+
     tracker = GestureTracker()
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     start_ms = time.monotonic_ns() // 1_000_000
@@ -827,7 +906,13 @@ def run_webcam(
     failed_reads = 0
     cap = None
     try:
-        with vision.GestureRecognizer.create_from_options(options) as recognizer:
+        with (
+            vision.GestureRecognizer.create_from_options(options) as recognizer,
+            vision.GestureRecognizer.create_from_options(recovery_options) as recovery,
+        ):
+            def scan(crop):
+                return recovery.recognize(MpImage(image_format=ImageFormat.SRGB, data=crop))
+
             cap = _open_camera(camera_index)
             last_reply = time.monotonic()
             if follow_unity:
@@ -853,24 +938,12 @@ def run_webcam(
                     MpImage(image_format=ImageFormat.SRGB, data=rgb),
                     ts_ms,
                 )
-                hands = [
-                    [Landmark(p.x, p.y, p.z) for p in hand]
-                    for hand in (result.hand_landmarks or [])
-                ]
-                world_hands = [
-                    [Landmark(p.x, p.y, p.z) for p in hand]
-                    for hand in (result.hand_world_landmarks or [])
-                ]
-                canned_gestures = [
-                    (g[0].category_name, float(g[0].score)) if g else ("None", 0.0)
-                    for g in (result.gestures or [])
-                ]
-
+                detections = _find_hands(rgb, result, scan)
                 packet = tracker.update(
-                    hands,
+                    [hand.points for hand in detections],
                     ts=ts_ms / 1000.0,
-                    world_hands=world_hands,
-                    canned_gestures=canned_gestures,
+                    world_hands=[hand.world for hand in detections],
+                    canned_gestures=[hand.gesture for hand in detections],
                 )
                 sock.sendto(json.dumps(packet).encode("utf-8"), (udp_host, udp_port))
 

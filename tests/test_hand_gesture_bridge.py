@@ -4,12 +4,13 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from hand_gesture_bridge import GestureTracker, Landmark
+from hand_gesture_bridge import GestureTracker, Landmark, _find_hands
 
 
 def _base_hand() -> list[Landmark]:
@@ -35,6 +36,67 @@ def _base_hand() -> list[Landmark]:
 
 def _shift_hand(pts: list[Landmark], dx: float, dy: float) -> list[Landmark]:
     return [Landmark(p.x + dx, p.y + dy, p.z) for p in pts]
+
+
+class TestEdgeDetection(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        self.frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    @staticmethod
+    def result(*hands):
+        return SimpleNamespace(hand_landmarks=list(hands), hand_world_landmarks=list(hands),
+                               gestures=[[SimpleNamespace(category_name="Victory", score=.9)] for _ in hands])
+
+    def test_missed_hand_recovered_with_original_coordinates_and_label(self):
+        left = _shift_hand(_base_hand(), -.36, 0)
+        right = _shift_hand(_base_hand(), .38, -.32)
+        right[8].z = -.12
+
+        def scan(tile):
+            height, width = tile.shape[:2]
+            pad = (height - 480) // 2
+            offset = 640 - (width - 2 * pad)
+            points = [Landmark((p.x*640 - offset + pad) / width, (p.y*480 + pad) / height, p.z*640/width)
+                      for p in right]
+            return self.result(points)
+
+        recovered = _find_hands(self.frame, self.result(left), scan)
+        self.assertEqual(len(recovered), 2)
+        self.assertEqual(recovered[1].gesture, ("Victory", .9))
+        for actual, expected in zip(recovered[1].points, right):
+            self.assertAlmostEqual(actual.x, expected.x)
+            self.assertAlmostEqual(actual.y, expected.y)
+            self.assertAlmostEqual(actual.z, expected.z)
+
+    def test_no_hands_in_primary_can_recover_both_edges(self):
+        scans = iter([_shift_hand(_base_hand(), -.36, -.30), _shift_hand(_base_hand(), .36, .15)])
+        found = _find_hands(self.frame, self.result(), lambda _: self.result(next(scans)))
+        self.assertEqual(len(found), 2)
+        self.assertLess(found[0].palm.x, .15)
+        self.assertGreater(found[1].palm.x, .85)
+
+    def test_repeated_palm_in_full_frame_and_crops_cannot_start_zoom(self):
+        hand = _base_hand()
+        count = 0
+
+        def scan(tile):
+            nonlocal count
+            height, width = tile.shape[:2]
+            pad = (height - 480) // 2
+            offset = count * (640 - width + 2 * pad)
+            count += 1
+            return self.result([Landmark((p.x*640 - offset + pad) / width, (p.y*480 + pad) / height)
+                                for p in hand])
+
+        found = _find_hands(self.frame, self.result(hand, _shift_hand(hand, .01, 0)), scan)
+        self.assertEqual(count, 2)
+        self.assertEqual(len(found), 1)
+
+    def test_two_distinct_palms_skip_extra_inference(self):
+        hands = self.result(_shift_hand(_base_hand(), -.31, 0), _shift_hand(_base_hand(), .31, 0))
+        found = _find_hands(self.frame, hands, lambda _: self.fail("Unnecessary edge pass"))
+        self.assertEqual(len(found), 2)
 
 
 class TestGestureTracker(unittest.TestCase):

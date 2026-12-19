@@ -23,6 +23,8 @@ The scene starts with diagnostics hidden. Leave them hidden for clean captures. 
 
 The readout below X/Y/Z shows the detected hand count. With both hands visible, spread them apart to zoom in or bring them together to zoom out. Neither hand needs to pinch. Twist the pair to roll. The zoom percentage shows the model scale. With one hand, pinch and move to rotate or make a V to pan. Hold a thumbs-up to toggle spin, a thumbs-down for precision, or the I-love-you sign to reset. Raise one index finger and guide the on-screen ring onto X, Y or Z. Hold for 0.38 seconds, then move off the button before selecting it again. The other axes stay unchanged. The bridge exits when the viewer closes and also stops if the viewer stops responding for two seconds.
 
+Tracking covers the full mirrored webcam image. When fewer than two hands are found, the tracker checks two overlapping regions with extra space around their edges. Keep the palm and the fingers that form the sign inside the camera frame. You can reach the screen corners with your index finger before it reaches the edge of the camera image.
+
 ## Launch troubleshooting
 
 - Use Unity Editor 6000.6.10f1. The bundled project uses URP, glTFast and the Input System. If Unity Hub installed the editor outside the usual Windows location, set `UNITY_EDITOR_PATH` in your local `.env`.
